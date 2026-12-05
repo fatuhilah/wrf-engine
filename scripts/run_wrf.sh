@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Hindari crash stack overflow saat menjalankan real.exe / wrf.exe
+ulimit -s unlimited || true
+
 # ==============================================================================
-# KONFIGURASI PATH DI DALAM DOCKER (Sesuaikan dengan Docker image WRF v4 kamu)
+# KONFIGURASI PATH DI DALAM DOCKER
 # ==============================================================================
 WPS_DIR="${WPS_DIR:-/wrf/WPS}"
 WRF_RUN_DIR="${WRF_RUN_DIR:-/wrf/WRF/run}"
@@ -56,6 +59,9 @@ cd "${WPS_DIR}"
 rm -f FILE:* PFILE:* GRIBFILE.* met_em.d* geo_em.d*
 
 cp "${WORK_DIR}/config/namelist.wps" ./namelist.wps
+sed -i 's/\r$//' namelist.wps
+printf "\n" >> namelist.wps
+
 cp "${WORK_DIR}"/geogrid/geo_em.d*.nc ./
 
 # Update start_date & end_date secara otomatis
@@ -70,10 +76,11 @@ echo ">>> Menjalankan ungrib.exe..."
 ./ungrib.exe
 
 echo ">>> Menjalankan metgrid.exe..."
-./metgrid.exe
+mpirun --allow-run-as-root -np "${NP}" ./metgrid.exe
 
-# Deteksi jumlah level vertikal GFS dari met_em agar real.exe tidak error
-MET_LEVELS=$(ncdump -h met_em.d01.*.nc | grep -m1 "num_metgrid_levels =" | awk '{print $3}')
+# Ambil 1 file met_em pertama agar ncdump tidak error banyak argumen
+FIRST_MET=$(ls -1 met_em.d01.*.nc | head -n 1)
+MET_LEVELS=$(ncdump -h "${FIRST_MET}" | awk '/num_metgrid_levels =/ {val=$3} END {print val}')
 echo ">>> Terdeteksi num_metgrid_levels = ${MET_LEVELS}"
 
 # ==============================================================================
@@ -84,6 +91,8 @@ rm -f met_em.d* wrfinput_d* wrfbdy_d* wrfout_d* rsl.*
 
 ln -sf "${WPS_DIR}"/met_em.d*.nc ./
 cp "${WORK_DIR}/config/namelist.input" ./namelist.input
+sed -i 's/\r$//' namelist.input
+printf "\n" >> namelist.input
 
 # Update tanggal & jumlah level metgrid di namelist.input
 sed -i -E "s|^(\s*start_year\s*=).*|\1 ${START_Y}, ${START_Y}, ${START_Y},|" namelist.input
@@ -101,10 +110,18 @@ if [[ -n "${MET_LEVELS}" ]]; then
 fi
 
 echo ">>> Menjalankan real.exe..."
-mpirun --allow-run-as-root -np "${NP}" ./real.exe
+mpirun --allow-run-as-root -np "${NP}" ./real.exe || {
+    echo "=== ERROR di real.exe (rsl.error.0000) ==="
+    tail -n 60 rsl.error.0000 || true
+    exit 1
+}
 
 echo ">>> Menjalankan wrf.exe..."
-mpirun --allow-run-as-root -np "${NP}" ./wrf.exe
+mpirun --allow-run-as-root -np "${NP}" ./wrf.exe || {
+    echo "=== ERROR di wrf.exe (rsl.error.0000) ==="
+    tail -n 60 rsl.error.0000 || true
+    exit 1
+}
 
 # ==============================================================================
 # 5. PINDAHKAN OUTPUT UNTUK POST-PROCESSING
