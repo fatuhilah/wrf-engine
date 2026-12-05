@@ -2,21 +2,27 @@ name: Daily WRF-v4 Samarinda Run
 
 on:
   schedule:
-    # Run 1 (Cycle 00 UTC): jalan pukul 04:40 UTC (12:40 WITA)
-    - cron: "40 4 * * *"
-    # Run 2 (Cycle 12 UTC): jalan pukul 16:40 UTC (00:40 WITA)
-    - cron: "40 16 * * *"
+    # Run 1 (Cycle 00 UTC): jalan pukul 04:15 UTC (12:15 WITA) -> Prakiraan 06 UTC - 06 UTC H+1
+    - cron: "15 4 * * *"
+    # Run 2 (Cycle 06 UTC): jalan pukul 10:15 UTC (18:15 WITA) -> Prakiraan 12 UTC - 12 UTC H+1
+    - cron: "15 10 * * *"
+    # Run 3 (Cycle 12 UTC): jalan pukul 16:15 UTC (00:15 WITA) -> Prakiraan 18 UTC - 18 UTC H+1
+    - cron: "15 16 * * *"
+    # Run 4 (Cycle 18 UTC): jalan pukul 22:15 UTC (06:15 WITA) -> Prakiraan 00 UTC H+1 - 00 UTC H+2
+    - cron: "15 22 * * *"
   workflow_dispatch:
     inputs:
       init_cycle:
-        description: "GFS Cycle UTC (auto, 00, atau 12)"
+        description: "GFS Cycle UTC (auto, 00, 06, 12, atau 18)"
         required: false
         default: "auto"
         type: choice
         options:
           - auto
           - "00"
+          - "06"
           - "12"
+          - "18"
 
 concurrency:
   group: wrf-samarinda-pipeline
@@ -75,7 +81,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          python scripts/postprocess.py --output-dir ./output
+          python -u scripts/postprocess.py --output-dir ./output
 
       - name: 8. Bersihkan File wrfout Mentah
         if: always()

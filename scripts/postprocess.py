@@ -2,18 +2,18 @@
 """
 Post-processing Operasional WRF-v4 (Multi-Domain d01/d02/d03, High-Res WebP)
 Samarinda & Bandara APT Pranoto (WALS)
+- Jendela operasional +06j s/d +30j (otomatis melewati spin-up +00j..+05j dengan baseline hujan +05j)
 - Ekstraksi titik stasiun & profil vertikal (d03 terdalam) -> Supabase PostgreSQL
-- Render 28 layer cuaca resolusi tinggi tiap 1 jam (d01, d02, d03) -> Supabase Storage
-- Pembersihan otomatis (auto-cleanup) baris DB lama & file Storage usang
+- Render paralel 28 layer cuaca resolusi tinggi tiap 1 jam (d01, d02, d03) -> Supabase Storage
+- Pembersihan otomatis (auto-cleanup) baris DB lama & file Storage usang (zero-downtime)
 """
 
-
-
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import glob
 import io
 import json
+import multiprocessing
 import os
 import time
 import warnings
@@ -40,8 +40,8 @@ warnings.filterwarnings("ignore")
 # KONFIGURASI STASIUN & KONSTANTA FISIKA
 # ==============================================================================
 STATIONS = {
-    "WALS": {"lat": -0.3744, "lon": 117.2564, "rwy_hdg": 40.0},      # APT Pranoto (RWY 04/22)
-    "SMD_CITY": {"lat": -0.5022, "lon": 117.1536, "rwy_hdg": None},  # Pusat Kota Samarinda
+    "WALS": {"lat": -0.37405, "lon": 117.24965, "rwy_hdg": 44.4},     # APT Pranoto (RWY 04/22)
+    "SMD_CITY": {"lat": -0.4825503, "lon": 117.1507384, "rwy_hdg": None},   # Pusat Kota Samarinda
 }
 
 SOUNDING_LEVELS_HPA = [1000, 925, 850, 700, 500, 400, 300, 200]
@@ -63,7 +63,7 @@ M_TO_FT = 3.28084
 
 
 # ==============================================================================
-# PALET WARNA KONTINU RGBA (DENGAN ALPHA RAMP HALUS TANPA POTONGAN KASAR)
+# PALET WARNA KONTINU RGBA (TERDIFERENSIASI & SKALA TROPIS KONTRAS TINGGI)
 # ==============================================================================
 def make_rgba_cmap(hex_colors, alpha_stops=None, n=256):
     """Buat colormap 256-level RGBA halus dengan kontrol transparansi."""
@@ -77,57 +77,70 @@ def make_rgba_cmap(hex_colors, alpha_stops=None, n=256):
 
 
 CMAPS = {
+    # 1. Hujan 1 Jam (0 - 50 mm/jam): Biru Muda -> Zamrud -> Kuning -> Merah -> Ungu Tua
     "rain": make_rgba_cmap(
-        ["#38bdf8", "#0284c7", "#10b981", "#84cc16", "#facc15", "#f97316", "#dc2626", "#9333ea", "#581c87"],
-        alpha_stops=[(0.0, 0.0), (0.015, 0.0), (0.05, 0.72), (0.2, 0.88), (1.0, 0.94)],
+        ["#bae6fd", "#38bdf8", "#0284c7", "#10b981", "#eab308", "#f97316", "#dc2626", "#9333ea", "#4c1d95"],
+        alpha_stops=[(0.0, 0.0), (0.006, 0.0), (0.025, 0.72), (0.15, 0.88), (1.0, 0.95)],
     ),
+    # 2. Akumulasi Hujan (0 - 100 mm): Teal -> Biru Royal -> Indigo -> Magenta -> Merah -> Emas
     "rain_acc": make_rgba_cmap(
-        ["#bae6fd", "#38bdf8", "#0284c7", "#16a34a", "#eab308", "#f97316", "#dc2626", "#7e22ce"],
-        alpha_stops=[(0.0, 0.0), (0.01, 0.0), (0.04, 0.68), (0.2, 0.88), (1.0, 0.94)],
+        ["#99f6e4", "#14b8a6", "#0284c7", "#1d4ed8", "#6d28d9", "#a21caf", "#e11d48", "#f59e0b", "#fef08a"],
+        alpha_stops=[(0.0, 0.0), (0.005, 0.0), (0.025, 0.70), (0.18, 0.88), (1.0, 0.95)],
     ),
+    # 3. Reflektivitas Radar mDBZ (10 - 60 dBZ): Skala Radar NEXRAD/BMKG (Tanpa Putih)
     "mdbz": make_rgba_cmap(
-        ["#00e5ff", "#0284c7", "#22c55e", "#15803d", "#fde047", "#f97316", "#dc2626", "#a21caf", "#f8fafc"],
-        alpha_stops=[(0.0, 0.0), (0.03, 0.0), (0.08, 0.75), (0.25, 0.90), (1.0, 0.95)],
+        ["#06b6d4", "#0284c7", "#22c55e", "#15803d", "#facc15", "#eab308", "#f97316", "#dc2626", "#991b1b", "#c026d3", "#701a75"],
+        alpha_stops=[(0.0, 0.0), (0.02, 0.0), (0.08, 0.76), (0.25, 0.90), (1.0, 0.96)],
     ),
+    # 4. MCAPE (200 - 3200 J/kg): Kuning Muda -> Amber -> Merah Tua -> Ungu Gelap
     "cape": make_rgba_cmap(
-        ["#fef08a", "#facc15", "#fb923c", "#ef4444", "#b91c1c", "#7e22ce", "#3b0764"],
-        alpha_stops=[(0.0, 0.0), (0.04, 0.0), (0.10, 0.65), (0.3, 0.86), (1.0, 0.92)],
+        ["#fef08a", "#facc15", "#f59e0b", "#ea580c", "#dc2626", "#991b1b", "#701a75", "#3b0764"],
+        alpha_stops=[(0.0, 0.0), (0.03, 0.0), (0.10, 0.65), (0.30, 0.86), (1.0, 0.93)],
     ),
+    # 5. Kelembapan Relatif RH (40 - 100%): Cokelat Kering -> Kuning -> Zamrud -> Cyan -> Biru -> Indigo Jenuh
     "rh": make_rgba_cmap(
-        ["#fef9c3", "#d9f99d", "#6ee7b7", "#2dd4bf", "#0ea5e9", "#2563eb", "#1e3a8a"],
-        alpha_stops=[(0.0, 0.18), (0.25, 0.45), (0.5, 0.78), (0.8, 0.88), (1.0, 0.92)],
+        ["#92400e", "#d97706", "#facc15", "#84cc16", "#10b981", "#06b6d4", "#2563eb", "#312e81"],
+        alpha_stops=[(0.0, 0.55), (0.35, 0.68), (0.65, 0.82), (1.0, 0.92)],
     ),
+    # 6. Kecepatan Angin (0 - 30 kt permukaan/menengah, 0 - 60 kt 200 hPa): Toska -> Biru -> Kuning -> Merah -> Ungu
     "wind": make_rgba_cmap(
-        ["#e0f2fe", "#7dd3fc", "#38bdf8", "#10b981", "#facc15", "#f97316", "#ef4444", "#9333ea"],
-        alpha_stops=[(0.0, 0.22), (0.12, 0.58), (0.35, 0.82), (1.0, 0.92)],
+        ["#ccfbf1", "#2dd4bf", "#0ea5e9", "#2563eb", "#eab308", "#f97316", "#dc2626", "#9333ea"],
+        alpha_stops=[(0.0, 0.28), (0.12, 0.62), (0.35, 0.82), (1.0, 0.92)],
     ),
+    # 7. Vortisitas Relatif 850 hPa (-14 s/d +14): Divergen Biru - Netral Transparan - Merah
     "vort": make_rgba_cmap(
-        ["#1d4ed8", "#3b82f6", "#93c5fd", "#ffffff", "#fca5a5", "#ef4444", "#991b1b"],
+        ["#1e3a8a", "#2563eb", "#93c5fd", "#ffffff", "#fca5a5", "#dc2626", "#7f1d1d"],
         alpha_stops=[(0.0, 0.88), (0.36, 0.65), (0.45, 0.0), (0.55, 0.0), (0.64, 0.65), (1.0, 0.88)],
     ),
+    # 8. Konvergensi 850 hPa (-12 s/d +12): Divergen Cokelat Divergensi - Netral - Toska Konvergensi
     "conv": make_rgba_cmap(
-        ["#92400e", "#d97706", "#fcd34d", "#ffffff", "#6ee7b7", "#0d9488", "#115e59"],
+        ["#78350f", "#d97706", "#fde68a", "#ffffff", "#6ee7b7", "#0d9488", "#134e4a"],
         alpha_stops=[(0.0, 0.84), (0.36, 0.55), (0.45, 0.0), (0.55, 0.0), (0.64, 0.68), (1.0, 0.90)],
     ),
+    # 9. Low-Level Wind Shear (2 - 26 kt): Kuning -> Oranye -> Merah -> Maroon Gelap
     "llws": make_rgba_cmap(
-        ["#fde047", "#f59e0b", "#ea580c", "#dc2626", "#7f1d1d"],
-        alpha_stops=[(0.0, 0.0), (0.08, 0.0), (0.18, 0.70), (0.5, 0.88), (1.0, 0.94)],
+        ["#fef08a", "#facc15", "#f97316", "#dc2626", "#991b1b", "#4c0519"],
+        alpha_stops=[(0.0, 0.0), (0.06, 0.0), (0.16, 0.72), (0.45, 0.88), (1.0, 0.94)],
     ),
+    # 10. Suhu Udara 2m (21 - 35 °C): Kontras tiap 2°C (Biru Sejuk -> Hijau -> Kuning -> Oranye -> Merah Tua)
     "temp": make_rgba_cmap(
-        ["#3b82f6", "#06b6d4", "#10b981", "#84cc16", "#eab308", "#f97316", "#dc2626", "#7f1d1d"],
-        alpha_stops=[(0.0, 0.78), (1.0, 0.86)],
+        ["#0284c7", "#06b6d4", "#10b981", "#84cc16", "#facc15", "#f97316", "#dc2626", "#7f1d1d"],
+        alpha_stops=[(0.0, 0.82), (1.0, 0.88)],
     ),
+    # 11. Tekanan MSLP Ekuator (1006 - 1014 hPa): Ungu Rendah -> Biru -> Mint -> Gading -> Amber -> Tembaga Tinggi
     "mslp": make_rgba_cmap(
-        ["#312e81", "#2563eb", "#38bdf8", "#a7f3d0", "#fef08a", "#fb923c", "#b91c1c"],
-        alpha_stops=[(0.0, 0.62), (1.0, 0.62)],
+        ["#4c1d95", "#2563eb", "#06b6d4", "#a7f3d0", "#fef3c7", "#f59e0b", "#b45309"],
+        alpha_stops=[(0.0, 0.68), (0.5, 0.60), (1.0, 0.68)],
     ),
+    # 12. Suhu Puncak Awan IR Enhanced (-85 s/d +10 °C): TANPA PUTIH (Ungu Gelap CB -> Merah -> Kuning -> Hijau -> Biru -> Slate)
     "ctt": make_rgba_cmap(
-        ["#f8fafc", "#a855f7", "#dc2626", "#f97316", "#facc15", "#22c55e", "#0284c7", "#334155"],
-        alpha_stops=[(0.0, 0.95), (0.55, 0.88), (0.82, 0.55), (0.94, 0.0), (1.0, 0.0)],
+        ["#3b0764", "#9333ea", "#e11d48", "#ea580c", "#facc15", "#10b981", "#0ea5e9", "#475569"],
+        alpha_stops=[(0.0, 0.94), (0.65, 0.88), (1.0, 0.76)],
     ),
+    # 13. Risiko Kabut / Dewpoint Spread (0 - 4.5 °C): Crimson Jenuh -> Oranye -> Kuning -> Hijau Pudar
     "fog": make_rgba_cmap(
-        ["#be123c", "#f43f5e", "#f59e0b", "#fde047", "#bbf7d0"],
-        alpha_stops=[(0.0, 0.90), (0.35, 0.82), (0.65, 0.45), (0.90, 0.0), (1.0, 0.0)],
+        ["#881337", "#e11d48", "#f97316", "#facc15", "#86efac"],
+        alpha_stops=[(0.0, 0.92), (0.35, 0.82), (0.65, 0.45), (0.90, 0.0), (1.0, 0.0)],
     ),
 }
 
@@ -220,14 +233,12 @@ def interp_3d_to_pressure(p_hpa_3d, field_3d, target_p_hpa):
     v1 = field_3d[k1, jj, ii]
     out = v0 + w * (v1 - v0)
 
-    # Jika tekanan permukaan < target (misal 1000 hPa di perbukitan), gunakan level terbawah
     out = np.where(p_hpa_3d[0] < target_p_hpa, field_3d[0], out)
     return out
 
 
 def compute_vort_conv_850(u850_ms, v850_ms, dx_m, dy_m, mapfac2d):
     """Hitung Vortisitas Relatif & Konvergensi 850 hPa (dalam satuan 10^-5 s^-1)."""
-    # Haluskan sedikit skala kisi mikro agar pola shearline/eddy terbaca jelas
     sigma = 1.4 if dx_m <= 1500 else (1.1 if dx_m <= 4000 else 0.8)
     u_s = gaussian_filter(u850_ms, sigma=sigma)
     v_s = gaussian_filter(v850_ms, sigma=sigma)
@@ -242,26 +253,68 @@ def compute_vort_conv_850(u850_ms, v850_ms, dx_m, dy_m, mapfac2d):
     return vort_1e5, conv_1e5
 
 
-def compute_ctt_2d(ds_t, t_c_3d, t2_c):
-    """Estimasi Cloud Top Temperature (°C) ala IR Satelit."""
-    if "CLDFRA" in ds_t:
-        cld = ds_t["CLDFRA"].values
-    else:
-        qc = ds_t["QCLOUD"].values if "QCLOUD" in ds_t else 0.0
-        qi = ds_t["QICE"].values if "QICE" in ds_t else 0.0
-        cld = np.where((qc + qi) > 1e-5, 1.0, 0.0)
-
-    has_cld = cld >= 0.35
+def compute_ctt_and_mask_2d(ds_t, p_pa, t_k, t_c_3d):
+    """
+    Estimasi Suhu Puncak Awan (°C) berbasis kedalaman optik kondensat (IWP+LWP dari puncak atmosfer)
+    beserta masker transparansi awan terpisah agar bebas artefak 'cincin pelangi' di tepi awan.
+    """
     nz, ny, nx = t_c_3d.shape
-    # Cari indeks tertinggi (k terbesar) yang memiliki awan
-    rev_idx = np.argmax(has_cld[::-1], axis=0)
-    top_k = (nz - 1) - rev_idx
-    any_cloud = np.any(has_cld, axis=0)
     jj, ii = np.indices((ny, nx))
-    return np.where(any_cloud, t_c_3d[top_k, jj, ii], np.maximum(t2_c, 15.0))
+
+    q_cond = np.zeros_like(t_c_3d, dtype=np.float32)
+    has_hydro = False
+    for vname in ("QCLOUD", "QICE", "QSNOW", "QGRAUP"):
+        if vname in ds_t:
+            q_cond += np.clip(ds_t[vname].values, 0.0, None)
+            has_hydro = True
+
+    if has_hydro and "PH" in ds_t and "PHB" in ds_t:
+        z_stag = (ds_t["PH"].values + ds_t["PHB"].values) / G_ACCEL
+        dz_m = np.maximum(np.diff(z_stag, axis=0), 1.0)
+        rho = p_pa / (RD * t_k)
+        # Jalur kondensat per lapisan (g/m^2)
+        layer_cwp_gm2 = q_cond * rho * dz_m * 1000.0
+        total_cwp_gm2 = np.sum(layer_cwp_gm2, axis=0)
+        # Integrasi dari puncak model ke bawah (setara kedalaman optik IR tau ~ 1 pada ~18 g/m^2)
+        cum_top_gm2 = np.cumsum(layer_cwp_gm2[::-1], axis=0)[::-1]
+        thresh_gm2 = np.maximum(np.minimum(18.0, 0.5 * total_cwp_gm2), 2.0)
+        reach = cum_top_gm2 >= thresh_gm2[None, :, :]
+        rev_idx = np.argmax(reach[::-1], axis=0)
+        top_k = (nz - 1) - rev_idx
+
+        any_cloud = total_cwp_gm2 >= 4.0
+        ctt_raw = t_c_3d[top_k, jj, ii].astype(np.float32)
+        cloud_alpha = np.clip((total_cwp_gm2 - 4.0) / 26.0, 0.0, 1.0).astype(np.float32)
+    else:
+        cld = ds_t["CLDFRA"].values if "CLDFRA" in ds_t else np.zeros_like(t_c_3d)
+        has_cld = cld >= 0.50
+        rev_idx = np.argmax(has_cld[::-1], axis=0)
+        top_k = (nz - 1) - rev_idx
+        any_cloud = np.any(has_cld, axis=0)
+        ctt_raw = t_c_3d[top_k, jj, ii].astype(np.float32)
+        cloud_alpha = np.where(
+            any_cloud,
+            np.clip((np.max(cld, axis=0) - 0.45) / 0.35, 0.0, 1.0),
+            0.0,
+        ).astype(np.float32)
+
+    # Isi piksel cerah di sekitar tepi awan dengan suhu awan terdekat (konvolusi ternormalisasi)
+    # sehingga saat di-upsample bicubic tidak pernah bercampur dengan suhu permukaan +28°C
+    if np.any(any_cloud):
+        w = np.where(any_cloud, 1.0, 0.0).astype(np.float32)
+        med_val = float(np.median(ctt_raw[any_cloud]))
+        w_blur = gaussian_filter(w, sigma=2.5)
+        num_blur = gaussian_filter(np.where(any_cloud, ctt_raw, 0.0).astype(np.float32), sigma=2.5)
+        edge_fill = np.where(w_blur > 1e-4, num_blur / np.maximum(w_blur, 1e-4), med_val)
+        ctt_clean = np.where(any_cloud, ctt_raw, edge_fill).astype(np.float32)
+    else:
+        ctt_clean = np.zeros((ny, nx), dtype=np.float32)
+        cloud_alpha = np.zeros((ny, nx), dtype=np.float32)
+
+    return ctt_clean, cloud_alpha, any_cloud
 
 
-def compute_fast_2d_cape(p_pa, t_c, qv, stride=5):
+def compute_fast_2d_cape(p_pa, t_c, qv, stride=6):
     ny, nx = p_pa.shape[1], p_pa.shape[2]
     ys = range(0, ny, stride)
     xs = range(0, nx, stride)
@@ -316,7 +369,21 @@ def classify_fog_risk(t2_c, td2_c, rh2_pct, wspd_kt, qcloud_gkg):
     return "LOW"
 
 
-def extract_station_data(ds_t, prev_rain2d, mdbz2d, station_code, cfg, iy, ix, run_id, valid_dt, fhour):
+def extract_station_data(
+    ds_t,
+    prev_rain2d,
+    spinup_rain_base2d,
+    mdbz2d,
+    ctt2d,
+    has_cld2d,
+    station_code,
+    cfg,
+    iy,
+    ix,
+    run_id,
+    valid_dt,
+    fhour,
+):
     psfc_pa = float(ds_t["PSFC"].values[iy, ix])
     hgt_m = float(ds_t["HGT"].values[iy, ix])
     t2_k = float(ds_t["T2"].values[iy, ix])
@@ -338,8 +405,10 @@ def extract_station_data(ds_t, prev_rain2d, mdbz2d, station_code, cfg, iy, ix, r
     wspd_10m_kt, wdir_10m_deg = uv_to_spd_dir_kt(u10, v10)
     rwy_hw, rwy_cw = compute_runway_wind(wspd_10m_kt, wdir_10m_deg, cfg["rwy_hdg"])
 
-    rain_acc = float(ds_t["RAINC"].values[iy, ix] + ds_t["RAINNC"].values[iy, ix])
-    rain_1h = max(0.0, rain_acc - float(prev_rain2d[iy, ix])) if prev_rain2d is not None else 0.0
+    rain_total = float(ds_t["RAINC"].values[iy, ix] + ds_t["RAINNC"].values[iy, ix])
+    rain_1h = max(0.0, rain_total - float(prev_rain2d[iy, ix])) if prev_rain2d is not None else 0.0
+    rain_base = float(spinup_rain_base2d[iy, ix]) if spinup_rain_base2d is not None else 0.0
+    rain_acc = max(0.0, rain_total - rain_base)
 
     p_pa_col = ds_t["P"].values[:, iy, ix] + ds_t["PB"].values[:, iy, ix]
     p_hpa_col = p_pa_col / 100.0
@@ -416,10 +485,10 @@ def extract_station_data(ds_t, prev_rain2d, mdbz2d, station_code, cfg, iy, ix, r
         cloud_low = float(np.max(cldfra[low_mask]) * 100.0) if np.any(low_mask) else 0.0
         cloud_mid = float(np.max(cldfra[mid_mask]) * 100.0) if np.any(mid_mask) else 0.0
         cloud_high = float(np.max(cldfra[high_mask]) * 100.0) if np.any(high_mask) else 0.0
-        cloudy_idx = np.where(cldfra >= 0.5)[0]
-        ctt_c = float(t_c_col[cloudy_idx[-1]]) if len(cloudy_idx) > 0 else t2_c
     else:
-        cloud_low = cloud_mid = cloud_high = ctt_c = None
+        cloud_low = cloud_mid = cloud_high = None
+
+    ctt_c = float(ctt2d[iy, ix]) if bool(has_cld2d[iy, ix]) else t2_c
 
     u925 = interp_at_pressure_1d(p_hpa_col, u_col, 925.0)
     v925 = interp_at_pressure_1d(p_hpa_col, v_col, 925.0)
@@ -503,7 +572,7 @@ def extract_station_data(ds_t, prev_rain2d, mdbz2d, station_code, cfg, iy, ix, r
 
 
 # ==============================================================================
-# ENGINE RENDER HIGH-RES WEBP (BICUBIC SMOOTH + STREAMLINE / WIND BARBS / ISOBAR)
+# ENGINE RENDER HIGH-RES WEBP (MULTI-CORE PARALLEL + BICUBIC SMOOTH)
 # ==============================================================================
 def upsample_smooth(arr2d, factor, sigma=0.75, clip_min=None, clip_max=None):
     clean = np.nan_to_num(arr2d, nan=float(np.nanmean(arr2d)) if np.any(np.isfinite(arr2d)) else 0.0)
@@ -524,9 +593,10 @@ def render_highres_webp(
     cmap_key,
     sigma=0.75,
     clip_min=None,
-    vector_mode=None,   # None | "stream" | "barbs"
+    vector_mode=None,     # None | "stream" | "barbs"
     uv_ms=None,
-    contour_step=None,  # Misal 1.0 untuk isobar MSLP
+    contour_step=None,    # 1.0 hPa di D01, 0.5 hPa di D02/D03
+    alpha_mask2d=None,    # Masker transparansi awan (khusus CTT agar tepi mulus tanpa halo)
 ):
     ny, nx = scalar2d.shape
     lon_min, lon_max = float(lon2d.min()), float(lon2d.max())
@@ -535,6 +605,13 @@ def render_highres_webp(
 
     factor = max(1.0, FINE_GRID_TARGET / float(max(ny, nx)))
     fine_scalar = upsample_smooth(scalar2d, factor, sigma=sigma, clip_min=clip_min)
+
+    norm_vals = Normalize(vmin=vmin, vmax=vmax, clip=True)(fine_scalar)
+    rgba_grid = CMAPS[cmap_key](norm_vals)
+
+    if alpha_mask2d is not None:
+        fine_mask = upsample_smooth(alpha_mask2d, factor, sigma=0.55, clip_min=0.0, clip_max=1.0)
+        rgba_grid[..., 3] *= fine_mask
 
     dpi = 150
     inch = RENDER_PIXELS / float(dpi)
@@ -546,33 +623,48 @@ def render_highres_webp(
     ax.set_xlim(lon_min, lon_max)
     ax.set_ylim(lat_min, lat_max)
 
-    # 1. Raster kontinyu 256-warna halus
+    # 1. Raster RGBA kontinyu 256-warna halus
     ax.imshow(
-        fine_scalar,
+        rgba_grid,
         origin="lower",
         extent=extent,
-        cmap=CMAPS[cmap_key],
-        norm=Normalize(vmin=vmin, vmax=vmax, clip=True),
         interpolation="bilinear",
         aspect="auto",
     )
 
     # 2. Kontur Isobar (khusus MSLP)
     if contour_step is not None:
-        ny_f, nx_f = fine_scalar.shape
-        x_f = np.linspace(lon_min, lon_max, nx_f)
-        y_f = np.linspace(lat_min, lat_max, ny_f)
-        c_min = np.floor(fine_scalar.min() / contour_step) * contour_step
-        c_max = np.ceil(fine_scalar.max() / contour_step) * contour_step
-        if c_max > c_min:
-            c_levels = np.arange(c_min, c_max + contour_step, contour_step)
-            cs = ax.contour(x_f, y_f, fine_scalar, levels=c_levels, colors="#0f172a", linewidths=0.95, alpha=0.85)
-            for col in cs.collections if hasattr(cs, "collections") else [cs]:
-                col.set_path_effects([pe.Stroke(linewidth=2.2, foreground=(1, 1, 1, 0.75)), pe.Normal()])
-            lbls = ax.clabel(cs, inline=True, fontsize=8.5, fmt="%d")
-            for txt in lbls:
-                txt.set_fontweight("bold")
-                txt.set_path_effects([pe.Stroke(linewidth=2.4, foreground="white"), pe.Normal()])
+        try:
+            ny_f, nx_f = fine_scalar.shape
+            x_f = np.linspace(lon_min, lon_max, nx_f)
+            y_f = np.linspace(lat_min, lat_max, ny_f)
+            c_min = np.floor(fine_scalar.min() / contour_step) * contour_step
+            c_max = np.ceil(fine_scalar.max() / contour_step) * contour_step
+            if c_max > c_min:
+                c_levels = np.arange(c_min, c_max + contour_step * 0.5, contour_step)
+                cs = ax.contour(
+                    x_f,
+                    y_f,
+                    fine_scalar,
+                    levels=c_levels,
+                    colors="#0f172a",
+                    linewidths=0.95,
+                    alpha=0.85,
+                )
+                stroke_fx = [pe.Stroke(linewidth=2.2, foreground=(1, 1, 1, 0.78)), pe.Normal()]
+                if hasattr(cs, "set_path_effects"):
+                    cs.set_path_effects(stroke_fx)
+                elif hasattr(cs, "collections"):
+                    for col in cs.collections:
+                        col.set_path_effects(stroke_fx)
+
+                fmt_str = "%.1f" if (contour_step % 1.0) != 0 else "%d"
+                lbls = ax.clabel(cs, inline=True, fontsize=8.5, fmt=fmt_str)
+                for txt in lbls:
+                    txt.set_fontweight("bold")
+                    txt.set_path_effects([pe.Stroke(linewidth=2.4, foreground="white"), pe.Normal()])
+        except Exception:
+            pass
 
     # 3. Overlay Vektor Angin: Streamline ATAU Wind Barbs
     if vector_mode and uv_ms is not None:
@@ -588,7 +680,7 @@ def render_highres_webp(
                 x_1d = np.linspace(lon_min, lon_max, nx_f)
                 y_1d = np.linspace(lat_min, lat_max, ny_f)
                 spd_f = np.hypot(u_f, v_f)
-                lw = 0.75 + 0.95 * np.clip(spd_f / 30.0, 0.0, 1.0)
+                lw = 0.75 + 0.95 * np.clip(spd_f / 25.0, 0.0, 1.0)
 
                 st = ax.streamplot(
                     x_1d,
@@ -630,12 +722,46 @@ def render_highres_webp(
     rgba = np.asarray(canvas.buffer_rgba())
     img = Image.fromarray(rgba, mode="RGBA")
     buf = io.BytesIO()
-    img.save(buf, format="WEBP", quality=88, method=4)
+    img.save(buf, format="WEBP", quality=86, method=1)
     fig.clear()
     return buf.getvalue()
 
 
-def build_hourly_layers(ds_t, prev_rain2d, dx_m, dy_m, mapfac2d):
+def _render_worker(task):
+    """Fungsi pekerja top-level untuk ProcessPoolExecutor agar render 28 layer paralel."""
+    (
+        layer_id,
+        lon2d,
+        lat2d,
+        arr2d,
+        vmin,
+        vmax,
+        cmap_key,
+        sigma,
+        clip_min,
+        vec_mode,
+        uv_pair,
+        c_step,
+        alpha_mask2d,
+    ) = task
+    webp_bytes = render_highres_webp(
+        lon2d=lon2d,
+        lat2d=lat2d,
+        scalar2d=arr2d,
+        vmin=vmin,
+        vmax=vmax,
+        cmap_key=cmap_key,
+        sigma=sigma,
+        clip_min=clip_min,
+        vector_mode=vec_mode,
+        uv_ms=uv_pair,
+        contour_step=c_step,
+        alpha_mask2d=alpha_mask2d,
+    )
+    return layer_id, webp_bytes
+
+
+def build_hourly_layers(ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfac2d):
     """Hitung semua bidang 2D untuk 1 jam prakiraan secara vektor."""
     p_pa = ds_t["P"].values + ds_t["PB"].values
     p_hpa = p_pa / 100.0
@@ -654,61 +780,79 @@ def build_hourly_layers(ds_t, prev_rain2d, dx_m, dy_m, mapfac2d):
     t2_c = t2_k - 273.15
     q2 = np.clip(ds_t["Q2"].values, 1e-6, None)
     td2_c = compute_td_2m_c(psfc_pa, q2)
-    u10 = ds_t["U10"].values
-    v10 = ds_t["V10"].values
-    wspd10_kt = np.hypot(u10, v10) * MS_TO_KT
+    u10 = ds_t["U10"].values.astype(np.float32)
+    v10 = ds_t["V10"].values.astype(np.float32)
+    wspd10_kt = (np.hypot(u10, v10) * MS_TO_KT).astype(np.float32)
 
-    rain_acc2d = ds_t["RAINC"].values + ds_t["RAINNC"].values
-    rain_1h2d = np.clip(rain_acc2d - prev_rain2d, 0.0, None) if prev_rain2d is not None else np.zeros_like(rain_acc2d)
+    rain_total2d = (ds_t["RAINC"].values + ds_t["RAINNC"].values).astype(np.float32)
+    rain_1h2d = (
+        np.clip(rain_total2d - prev_rain2d, 0.0, None)
+        if prev_rain2d is not None
+        else np.zeros_like(rain_total2d)
+    )
+    rain_acc2d = (
+        np.clip(rain_total2d - spinup_rain_base2d, 0.0, None)
+        if spinup_rain_base2d is not None
+        else rain_total2d.copy()
+    )
 
-    mdbz2d = compute_mdbz_2d(ds_t, p_pa, t_k)
-    mslp2d = compute_mslp_2d(psfc_pa, hgt_m, t2_k, q2)
-    ctt2d = compute_ctt_2d(ds_t, t_c, t2_c)
-    fog_spread2d = np.clip(t2_c - td2_c, 0.0, 10.0)
-    cape2d = compute_fast_2d_cape(p_pa, t_c, qv, stride=5)
+    mdbz2d = compute_mdbz_2d(ds_t, p_pa, t_k).astype(np.float32)
+    mslp2d = compute_mslp_2d(psfc_pa, hgt_m, t2_k, q2).astype(np.float32)
+    ctt2d, ctt_alpha2d, has_cld2d = compute_ctt_and_mask_2d(ds_t, p_pa, t_k, t_c)
+    fog_spread2d = np.clip(t2_c - td2_c, 0.0, 10.0).astype(np.float32)
+    cape2d = compute_fast_2d_cape(p_pa, t_c, qv, stride=6).astype(np.float32)
 
     rh_3d = compute_rh_3d_pct(p_pa, t_c, qv)
-    rh_levels = {lvl: interp_3d_to_pressure(p_hpa, rh_3d, float(lvl)) for lvl in RH_LEVELS_HPA}
+    rh_levels = {
+        lvl: interp_3d_to_pressure(p_hpa, rh_3d, float(lvl)).astype(np.float32)
+        for lvl in RH_LEVELS_HPA
+    }
 
     wind_levels = {}
     for lvl in WIND_UPPER_HPA:
-        u_l = interp_3d_to_pressure(p_hpa, u_3d, float(lvl))
-        v_l = interp_3d_to_pressure(p_hpa, v_3d, float(lvl))
-        wind_levels[lvl] = (u_l, v_l, np.hypot(u_l, v_l) * MS_TO_KT)
+        u_l = interp_3d_to_pressure(p_hpa, u_3d, float(lvl)).astype(np.float32)
+        v_l = interp_3d_to_pressure(p_hpa, v_3d, float(lvl)).astype(np.float32)
+        wind_levels[lvl] = (u_l, v_l, (np.hypot(u_l, v_l) * MS_TO_KT).astype(np.float32))
 
     u925, v925, _ = wind_levels[925]
-    llws2d = np.hypot(u925 - u10, v925 - v10) * MS_TO_KT
+    llws2d = (np.hypot(u925 - u10, v925 - v10) * MS_TO_KT).astype(np.float32)
 
     u850, v850, _ = wind_levels[850]
     vort850, conv850 = compute_vort_conv_850(u850, v850, dx_m, dy_m, mapfac2d)
+    vort850 = vort850.astype(np.float32)
+    conv850 = conv850.astype(np.float32)
 
-    # Susun spesifikasi render 28 layer
+    # Isobar 0.5 hPa untuk D02/D03 agar gradien tekanan lokal Kalimantan terbaca, 1.0 hPa di D01
+    isobar_step = 0.5 if dx_m <= 5000.0 else 1.0
+
+    # Susun spesifikasi render 28 layer:
+    # (layer_id, arr2d, vmin, vmax, cmap_key, sigma, clip_min, vec_mode, uv_pair, c_step, alpha_mask2d)
     jobs = [
-        ("rain_1h", rain_1h2d, 0.0, 50.0, "rain", 0.65, 0.0, None, None, None),
-        ("rain_acc", rain_acc2d, 0.0, 150.0, "rain_acc", 0.70, 0.0, None, None, None),
-        ("mdbz", mdbz2d, 8.0, 62.0, "mdbz", 0.65, 0.0, None, None, None),
-        ("cape", cape2d, 150.0, 3500.0, "cape", 0.90, 0.0, None, None, None),
-        ("wind_10m_stream", wspd10_kt, 0.0, 40.0, "wind", 0.85, 0.0, "stream", (u10, v10), None),
-        ("wind_10m_barbs", wspd10_kt, 0.0, 40.0, "wind", 0.85, 0.0, "barbs", (u10, v10), None),
-        ("vort_850", vort850, -14.0, 14.0, "vort", 0.90, None, "stream", (u850, v850), None),
-        ("conv_850", conv850, -12.0, 12.0, "conv", 0.90, None, "stream", (u850, v850), None),
-        ("llws", llws2d, 3.0, 30.0, "llws", 0.85, 0.0, None, None, None),
-        ("temp_2m", t2_c, 20.0, 36.0, "temp", 0.85, None, None, None, None),
-        ("mslp", mslp2d, 1004.0, 1016.0, "mslp", 1.15, None, None, None, 1.0),
-        ("ctt", ctt2d, -80.0, 10.0, "ctt", 0.65, None, None, None, None),
-        ("fog_spread", fog_spread2d, 0.0, 4.5, "fog", 0.80, 0.0, None, None, None),
+        ("rain_1h", rain_1h2d, 0.0, 50.0, "rain", 0.60, 0.0, None, None, None, None),
+        ("rain_acc", rain_acc2d, 0.0, 100.0, "rain_acc", 0.65, 0.0, None, None, None, None),
+        ("mdbz", mdbz2d, 10.0, 60.0, "mdbz", 0.55, 0.0, None, None, None, None),
+        ("cape", cape2d, 200.0, 3200.0, "cape", 0.85, 0.0, None, None, None, None),
+        ("wind_10m_stream", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, "stream", (u10, v10), None, None),
+        ("wind_10m_barbs", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, "barbs", (u10, v10), None, None),
+        ("vort_850", vort850, -14.0, 14.0, "vort", 0.85, None, "stream", (u850, v850), None, None),
+        ("conv_850", conv850, -12.0, 12.0, "conv", 0.85, None, "stream", (u850, v850), None, None),
+        ("llws", llws2d, 2.0, 26.0, "llws", 0.80, 0.0, None, None, None, None),
+        ("temp_2m", t2_c.astype(np.float32), 21.0, 35.0, "temp", 0.45, None, None, None, None, None),
+        ("mslp", mslp2d, 1006.0, 1014.0, "mslp", 1.05, None, None, None, isobar_step, None),
+        ("ctt", ctt2d, -85.0, 10.0, "ctt", 0.55, None, None, None, None, ctt_alpha2d),
+        ("fog_spread", fog_spread2d, 0.0, 4.5, "fog", 0.75, 0.0, None, None, None, None),
     ]
 
     for lvl in RH_LEVELS_HPA:
-        jobs.append((f"rh_{lvl}", rh_levels[lvl], 35.0, 100.0, "rh", 0.90, 0.0, None, None, None))
+        jobs.append((f"rh_{lvl}", rh_levels[lvl], 40.0, 100.0, "rh", 0.75, 0.0, None, None, None, None))
 
     for lvl in WIND_UPPER_HPA:
         u_l, v_l, spd_l = wind_levels[lvl]
-        vmax_w = 75.0 if lvl == 200 else 45.0
-        jobs.append((f"wind_{lvl}_stream", spd_l, 0.0, vmax_w, "wind", 0.85, 0.0, "stream", (u_l, v_l), None))
-        jobs.append((f"wind_{lvl}_barbs", spd_l, 0.0, vmax_w, "wind", 0.85, 0.0, "barbs", (u_l, v_l), None))
+        vmax_w = 60.0 if lvl == 200 else 30.0
+        jobs.append((f"wind_{lvl}_stream", spd_l, 0.0, vmax_w, "wind", 0.75, 0.0, "stream", (u_l, v_l), None, None))
+        jobs.append((f"wind_{lvl}_barbs", spd_l, 0.0, vmax_w, "wind", 0.75, 0.0, "barbs", (u_l, v_l), None, None))
 
-    return rain_acc2d, mdbz2d, jobs
+    return rain_total2d, mdbz2d, ctt2d, has_cld2d, jobs
 
 
 # ==============================================================================
@@ -742,7 +886,6 @@ def list_all_files_in_folder(sb, folder):
             break
         for item in res:
             name = item.get("name")
-            # Folder virtual memiliki id == None di Supabase Storage
             if name and item.get("id") is not None:
                 full_path = f"{folder}/{name}" if folder else name
                 files.append(full_path)
@@ -756,7 +899,6 @@ def cleanup_supabase_old_data(sb, active_run_id, valid_storage_paths):
     """Hapus baris DB run terdahulu & sapu file Storage yatim/usang agar kuota selalu lega."""
     print(">>> Menjalankan auto-cleanup database & storage Supabase...")
 
-    # 1. Hapus data run lama di PostgreSQL (hanya sisakan run aktif terbaru)
     try:
         sb.table("point_forecasts").delete().neq("run_id", active_run_id).execute()
         sb.table("sounding_profiles").delete().neq("run_id", active_run_id).execute()
@@ -765,7 +907,6 @@ def cleanup_supabase_old_data(sb, active_run_id, valid_storage_paths):
     except Exception as e:
         print(f"    [WARN] Gagal membersihkan sebagian baris DB lama: {e}")
 
-    # 2. Hapus file usang di Supabase Storage (misal .png lama atau domain yang tidak dipakai)
     folders_to_scan = [
         STORAGE_PREFIX,
         f"{STORAGE_PREFIX}/d01",
@@ -798,6 +939,7 @@ def cleanup_supabase_old_data(sb, active_run_id, valid_storage_paths):
 # MAIN PIPELINE
 # ==============================================================================
 def main():
+    t0_all = time.time()
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", default="./output", help="Folder berisi file wrfout_d*")
     args = parser.parse_args()
@@ -806,7 +948,6 @@ def main():
     sb_key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
     sb = create_client(sb_url, sb_key)
 
-    # Deteksi semua domain yang tersedia (d01, d02, d03)
     domain_files = {}
     for dom in (1, 2, 3):
         matches = sorted(glob.glob(os.path.join(args.output_dir, f"wrfout_d0{dom}_*")))
@@ -819,10 +960,24 @@ def main():
     max_dom = max(domain_files.keys())
     print(f">>> Domain terdeteksi: {[f'd0{d}' for d in sorted(domain_files.keys())]} (Terfokus: d0{max_dom})")
 
-    # Baca waktu inisialisasi dari domain terdalam
     with xr.open_dataset(domain_files[max_dom]) as ds_ref:
         ref_times = parse_wrf_times(ds_ref["Times"])
     init_dt = ref_times[0]
+    max_avail_fhour = int(round((ref_times[-1] - init_dt).total_seconds() / 3600.0))
+
+    # Jika output simulasi >= 30 jam, gunakan jendela operasional +06j s/d +30j (lewati spin-up +00j..+05j)
+    # Jika kurang dari 30 jam (misal uji lokal 24 jam), fallback aman ke +00j s/d max_avail_fhour
+    if max_avail_fhour >= 30:
+        start_fhour = 6
+        end_fhour = 30
+    else:
+        start_fhour = 0
+        end_fhour = max_avail_fhour
+
+    print(
+        f">>> Init Run: {init_dt.isoformat()} | Jendela Tayang Operasional: "
+        f"+{start_fhour:02d}j s/d +{end_fhour:02d}j"
+    )
 
     run_res = (
         sb.table("wrf_runs")
@@ -842,26 +997,34 @@ def main():
 
     manifest_domains = {}
     valid_storage_paths = set()
+    published_fhours = []
     all_point_rows = []
     all_sounding_rows = []
-    upload_futures = []
 
-    with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as uploader:
+    mp_ctx = multiprocessing.get_context("spawn")
+    render_workers = min(4, os.cpu_count() or 2)
+    print(f">>> Menyiapkan {render_workers} worker render CPU paralel & {UPLOAD_WORKERS} thread upload...")
+
+    with (
+        ProcessPoolExecutor(max_workers=render_workers, mp_context=mp_ctx) as render_pool,
+        ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as uploader,
+    ):
         for dom in sorted(domain_files.keys()):
             fpath = domain_files[dom]
             dom_key = f"d0{dom}"
+            t0_dom = time.time()
             print(f"\n>>> Memproses Domain {dom_key} ({fpath})...")
 
             ds = xr.open_dataset(fpath)
             times = parse_wrf_times(ds["Times"])
-            lat2d = ds["XLAT"].isel(Time=0).values
-            lon2d = ds["XLONG"].isel(Time=0).values
+            lat2d = ds["XLAT"].isel(Time=0).values.astype(np.float32)
+            lon2d = ds["XLONG"].isel(Time=0).values.astype(np.float32)
             dx_m = float(ds.attrs.get("DX", 9000.0))
             dy_m = float(ds.attrs.get("DY", 9000.0))
             mapfac2d = (
-                ds["MAPFAC_M"].isel(Time=0).values
+                ds["MAPFAC_M"].isel(Time=0).values.astype(np.float32)
                 if "MAPFAC_M" in ds
-                else np.ones_like(lat2d)
+                else np.ones_like(lat2d, dtype=np.float32)
             )
 
             dom_bounds = [
@@ -875,7 +1038,6 @@ def main():
                 "bounds": dom_bounds,
             }
 
-            # Ekstrak titik stasiun hanya dari domain terdalam (resolusi paling tajam)
             station_ij = (
                 {c: find_nearest_ij(lat2d, lon2d, cfg["lat"], cfg["lon"]) for c, cfg in STATIONS.items()}
                 if dom == max_dom
@@ -883,73 +1045,120 @@ def main():
             )
 
             prev_rain2d = None
+            spinup_rain_base2d = None
+            domain_upload_futures = []
+
             for t_idx, valid_dt in enumerate(times):
-                ds_t = ds.isel(Time=t_idx)
                 fhour = int(round((valid_dt - init_dt).total_seconds() / 3600.0))
+
+                # Lewati jam spin-up awal, tetapi rekam baseline hujan di (start_fhour - 1) misal +05j
+                if fhour < start_fhour:
+                    if fhour == start_fhour - 1:
+                        ds_prev = ds.isel(Time=t_idx)
+                        prev_rain2d = (
+                            ds_prev["RAINC"].values + ds_prev["RAINNC"].values
+                        ).astype(np.float32)
+                        spinup_rain_base2d = prev_rain2d.copy()
+                    continue
+
+                if fhour > end_fhour:
+                    break
+
+                ds_t = ds.isel(Time=t_idx)
                 fh_str = f"{fhour:02d}"
                 print(f"    [{dom_key}] Lead time +{fh_str}j ({valid_dt.isoformat()})")
 
-                rain_acc2d, mdbz2d, render_jobs = build_hourly_layers(
-                    ds_t, prev_rain2d, dx_m, dy_m, mapfac2d
+                if dom == max_dom and fhour not in published_fhours:
+                    published_fhours.append(fhour)
+
+                rain_total2d, mdbz2d, ctt2d, has_cld2d, render_jobs = build_hourly_layers(
+                    ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfac2d
                 )
 
                 if dom == max_dom and station_ij is not None:
                     for code, cfg in STATIONS.items():
                         iy, ix = station_ij[code]
                         pt_row, snd_rows = extract_station_data(
-                            ds_t, prev_rain2d, mdbz2d, code, cfg, iy, ix, run_id, valid_dt, fhour
+                            ds_t,
+                            prev_rain2d,
+                            spinup_rain_base2d,
+                            mdbz2d,
+                            ctt2d,
+                            has_cld2d,
+                            code,
+                            cfg,
+                            iy,
+                            ix,
+                            run_id,
+                            valid_dt,
+                            fhour,
                         )
                         all_point_rows.append(pt_row)
                         all_sounding_rows.extend(snd_rows)
 
-                prev_rain2d = rain_acc2d.copy()
+                prev_rain2d = rain_total2d.copy()
 
-                # Render WebP & kirim paralel ke Supabase Storage
-                for (
-                    layer_id,
-                    arr2d,
-                    vmin,
-                    vmax,
-                    cmap_key,
-                    sigma,
-                    clip_min,
-                    vec_mode,
-                    uv_pair,
-                    c_step,
-                ) in render_jobs:
-                    webp_bytes = render_highres_webp(
+                # Render 28 layer secara paralel di semua core CPU lalu antrekan ke thread uploader
+                worker_tasks = [
+                    (
+                        layer_id,
                         lon2d,
                         lat2d,
                         arr2d,
-                        vmin=vmin,
-                        vmax=vmax,
-                        cmap_key=cmap_key,
-                        sigma=sigma,
-                        clip_min=clip_min,
-                        vector_mode=vec_mode,
-                        uv_ms=uv_pair,
-                        contour_step=c_step,
+                        vmin,
+                        vmax,
+                        cmap_key,
+                        sigma,
+                        clip_min,
+                        vec_mode,
+                        uv_pair,
+                        c_step,
+                        alpha_mask2d,
                     )
+                    for (
+                        layer_id,
+                        arr2d,
+                        vmin,
+                        vmax,
+                        cmap_key,
+                        sigma,
+                        clip_min,
+                        vec_mode,
+                        uv_pair,
+                        c_step,
+                        alpha_mask2d,
+                    ) in render_jobs
+                ]
+
+                for layer_id, webp_bytes in render_pool.map(_render_worker, worker_tasks):
                     rel_path = f"{STORAGE_PREFIX}/{dom_key}/{layer_id}_f{fh_str}.webp"
                     valid_storage_paths.add(rel_path)
-                    upload_futures.append(
+                    domain_upload_futures.append(
                         uploader.submit(upload_bytes_retry, sb, rel_path, webp_bytes, "image/webp")
                     )
 
             ds.close()
 
-        # Tunggu seluruh antrean upload WebP selesai
-        print(f"\n>>> Menunggu penyelesaian upload {len(upload_futures)} file gambar ke Supabase Storage...")
-        for fut in as_completed(upload_futures):
-            fut.result()
+            print(
+                f"    -> Menunggu penyelesaian upload {len(domain_upload_futures)} file "
+                f"{dom_key} ke Supabase Storage..."
+            )
+            for fut in as_completed(domain_upload_futures):
+                fut.result()
+            print(f"    -> Domain {dom_key} tuntas dalam {time.time() - t0_dom:.1f} detik.")
 
-    # Upload manifest.json (multi-domain) + bounds.json (kompatibilitas)
+    published_fhours.sort()
+
+    # Upload manifest.json (multi-domain + metadata jendela jam) & bounds.json (kompatibilitas)
     manifest_payload = json.dumps(
         {
             "init_time_utc": init_dt.isoformat(),
             "max_domain": max_dom,
             "default_domain": f"d0{max_dom}",
             "image_ext": "webp",
+            "start_fhour": start_fhour,
+            "end_fhour": end_fhour,
+            "forecast_hours": published_fhours,
             "domains": manifest_domains,
         }
     ).encode("utf-8")
@@ -969,7 +1178,10 @@ def main():
     valid_storage_paths.add(bounds_path)
 
     # Bulk upsert data stasiun & sounding
-    print(f">>> Mengirim {len(all_point_rows)} baris point_forecasts & {len(all_sounding_rows)} baris sounding_profiles...")
+    print(
+        f"\n>>> Mengirim {len(all_point_rows)} baris point_forecasts & "
+        f"{len(all_sounding_rows)} baris sounding_profiles..."
+    )
     if all_point_rows:
         sb.table("point_forecasts").upsert(
             all_point_rows, on_conflict="run_id,station_code,valid_time_utc"
@@ -986,8 +1198,12 @@ def main():
     # Bersihkan run lama di DB & file sampah di Storage
     cleanup_supabase_old_data(sb, run_id, valid_storage_paths)
 
-    print(">>> Seluruh proses post-processing multi-domain & auto-cleanup tuntas!")
+    print(
+        f">>> Seluruh proses post-processing multi-domain & auto-cleanup tuntas "
+        f"dalam {(time.time() - t0_all) / 60.0:.1f} menit!"
+    )
 
 
 if __name__ == "__main__":
     main()
+    
