@@ -7,13 +7,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NETCDF_classic=1 \
     WRF_DIR=/wrf/WRF \
     WPS_DIR=/wrf/WPS \
-    WRF_RUN_DIR=/wrf/WRF/run \
-    JASPERLIB=/wrf/WPS/grib2/lib \
-    JASPERINC=/wrf/WPS/grib2/include
+    WRF_RUN_DIR=/wrf/WRF/run
 
-# 1. Install compiler, MPI, NetCDF, dan utilitas
+# 1. Install compiler, MPI, NetCDF, dan tools build GRIB2 (cmake, wget, bzip2, file)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential gfortran m4 csh tcsh perl curl git ca-certificates \
+    build-essential gfortran m4 csh tcsh perl curl wget git ca-certificates \
+    cmake bzip2 xz-utils file \
     openmpi-bin libopenmpi-dev \
     libnetcdf-dev libnetcdff-dev netcdf-bin libhdf5-dev \
     zlib1g-dev libpng-dev \
@@ -39,8 +38,8 @@ RUN git clone --depth 1 --branch ${WPS_VERSION} \
       https://github.com/wrf-model/WPS.git /wrf/WPS \
     && cd /wrf/WPS \
     && printf "3\n" | ./configure --build-grib2-libs \
-    && ./compile \
-    && ls -lh geogrid/src/geogrid.exe ungrib/src/ungrib.exe metgrid/src/metgrid.exe
+    && ./compile > compile_wps.log 2>&1 \
+    && (ls -lh geogrid/src/geogrid.exe ungrib/src/ungrib.exe metgrid/src/metgrid.exe || (tail -n 60 compile_wps.log && exit 1))
 
 WORKDIR /work
 CMD ["/bin/bash"]

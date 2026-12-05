@@ -35,3 +35,15 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository_owner }}/wrf-v4:latest
             ghcr.io/${{ github.repository_owner }}/wrf-v4:4.8.1
+
+            - name: Build & Push Image ke GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./docker
+          file: ./docker/Dockerfile
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/wrf-v4:latest
+            ghcr.io/${{ github.repository_owner }}/wrf-v4:4.8.1
