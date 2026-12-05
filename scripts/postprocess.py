@@ -631,7 +631,7 @@ def render_highres_webp(
     img = Image.fromarray(rgba, mode="RGBA")
     buf = io.BytesIO()
     img.save(buf, format="WEBP", quality=88, method=4)
-    plt.Figure.clear(fig)
+    fig.clear()
     return buf.getvalue()
 
 
