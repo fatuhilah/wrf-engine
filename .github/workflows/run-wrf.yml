@@ -2,14 +2,25 @@ name: Daily WRF-v4 Samarinda Run
 
 on:
   schedule:
-    # Jalan otomatis setiap hari pukul 04:30 UTC (12:30 WITA) untuk cycle GFS 00 UTC
-    - cron: "30 4 * * *"
+    # Run 1 (Cycle 00 UTC): jalan pukul 04:40 UTC (12:40 WITA)
+    - cron: "40 4 * * *"
+    # Run 2 (Cycle 12 UTC): jalan pukul 16:40 UTC (00:40 WITA)
+    - cron: "40 16 * * *"
   workflow_dispatch:
     inputs:
       init_cycle:
-        description: "GFS Cycle UTC (00 atau 12)"
+        description: "GFS Cycle UTC (auto, 00, atau 12)"
         required: false
-        default: "00"
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "00"
+          - "12"
+
+concurrency:
+  group: wrf-samarinda-pipeline
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,7 +33,7 @@ jobs:
 
     env:
       WRF_DOCKER_IMAGE: ghcr.io/fatuhilah/wrf-v4:latest
-      INIT_CYCLE: ${{ github.event.inputs.init_cycle || '00' }}
+      INIT_CYCLE: ${{ inputs.init_cycle || github.event.inputs.init_cycle || 'auto' }}
 
     steps:
       - name: 1. Checkout Repository
@@ -38,7 +49,7 @@ jobs:
       - name: 3. Siapkan Folder Output & Bersihkan Format CRLF Windows
         run: |
           mkdir -p output
-          sed -i 's/\r$//' scripts/run_wrf.sh config/namelist.wps config/namelist.input
+          sed -i 's/\r$//' scripts/run_wrf.sh scripts/postprocess.py config/namelist.wps config/namelist.input
           chmod +x scripts/run_wrf.sh
 
       - name: 4. Jalankan Simulasi WRF v4 di dalam Docker

@@ -13,16 +13,43 @@ WORK_DIR="/work"
 GFS_DIR="/tmp/gfs_data"
 OUTPUT_DIR="${WORK_DIR}/output"
 
-INIT_CYCLE="${INIT_CYCLE:-00}"
+INIT_CYCLE="${INIT_CYCLE:-auto}"
 FORECAST_HOURS=24
-NP="$(nproc)" # Umumnya 4 core di runner gratis GitHub Actions
+NP="$(nproc)"
 
 # ==============================================================================
-# 1. HITUNG TANGGAL START & END (UTC)
+# 1. DETEKSI OTOMATIS TANGGAL & CYCLE GFS TERBARU (UTC)
 # ==============================================================================
-START_Y=$(date -u +%Y)
-START_M=$(date -u +%m)
-START_D=$(date -u +%d)
+CUR_UTC_MIN=$(( 10#$(date -u +%H) * 60 + 10#$(date -u +%M) ))
+
+if [[ "${INIT_CYCLE}" == "auto" || -z "${INIT_CYCLE}" ]]; then
+    if (( CUR_UTC_MIN >= 960 )); then
+        # >= 16:00 UTC (00:00 WITA) -> GFS 12Z hari ini sudah siap
+        TARGET_DATE_STR="today"
+        INIT_CYCLE="12"
+    elif (( CUR_UTC_MIN >= 240 )); then
+        # 04:00 s/d 15:59 UTC (12:00 s/d 23:59 WITA) -> GFS 00Z hari ini siap
+        TARGET_DATE_STR="today"
+        INIT_CYCLE="00"
+    else
+        # 00:00 s/d 03:59 UTC (08:00 s/d 11:59 WITA) -> pakai GFS 12Z kemarin
+        TARGET_DATE_STR="yesterday"
+        INIT_CYCLE="12"
+    fi
+else
+    # Pengaman jika user klik manual '12' atau '00' sebelum jam rilis NOAA
+    if [[ "${INIT_CYCLE}" == "12" ]] && (( CUR_UTC_MIN < 960 )); then
+        TARGET_DATE_STR="yesterday"
+    elif [[ "${INIT_CYCLE}" == "00" ]] && (( CUR_UTC_MIN < 240 )); then
+        TARGET_DATE_STR="yesterday"
+    else
+        TARGET_DATE_STR="today"
+    fi
+fi
+
+START_Y=$(date -u -d "${TARGET_DATE_STR}" +%Y)
+START_M=$(date -u -d "${TARGET_DATE_STR}" +%m)
+START_D=$(date -u -d "${TARGET_DATE_STR}" +%d)
 START_YMD="${START_Y}${START_M}${START_D}"
 
 BASE_UTC="${START_Y}-${START_M}-${START_D} ${INIT_CYCLE}:00:00 UTC"
@@ -34,15 +61,14 @@ END_H=$(date -u -d "${BASE_UTC} + ${FORECAST_HOURS} hours" +%H)
 START_STR="${START_Y}-${START_M}-${START_D}_${INIT_CYCLE}:00:00"
 END_STR="${END_Y}-${END_M}-${END_D}_${END_H}:00:00"
 
-echo ">>> Memulai run WRF: ${START_STR} hingga ${END_STR} (${NP} core)"
+echo ">>> Memulai run WRF Cycle ${INIT_CYCLE}Z: ${START_STR} hingga ${END_STR} (${NP} core)"
 
 # ==============================================================================
 # 2. DOWNLOAD GFS 0.25 DERAJAT (SUBSET KALIMANTAN VIA NOAA NOMADS)
 # ==============================================================================
 mkdir -p "${GFS_DIR}" "${OUTPUT_DIR}"
-echo ">>> Mengunduh data GFS 0.25° untuk wilayah Kalimantan..."
+echo ">>> Mengunduh data GFS 0.25° (${START_YMD} ${INIT_CYCLE}Z) untuk Kalimantan..."
 
-# Bounding box longgar mengelilingi d01 Kaltim: lon 108..126, lat -10..8
 for fh in $(seq -w 0 3 "${FORECAST_HOURS}"); do
     FH3=$(printf "%03d" $((10#$fh)))
     FILE_NAME="gfs.t${INIT_CYCLE}z.pgrb2.0p25.f${FH3}"
@@ -64,21 +90,21 @@ printf "\n" >> namelist.wps
 
 cp "${WORK_DIR}"/geogrid/geo_em.d*.nc ./
 
-# Update start_date & end_date secara otomatis
 sed -i -E "s|^(\s*start_date\s*=).*|\1 '${START_STR}','${START_STR}','${START_STR}',|" namelist.wps
 sed -i -E "s|^(\s*end_date\s*=).*|\1 '${END_STR}','${END_STR}','${END_STR}',|" namelist.wps
 
-# Link Vtable GFS dan file GRIB2
 ln -sf ungrib/Variable_Tables/Vtable.GFS ./Vtable
 ./link_grib.csh "${GFS_DIR}/gfs.t${INIT_CYCLE}z.pgrb2.0p25.f*"
 
 echo ">>> Menjalankan ungrib.exe..."
 ./ungrib.exe
 
+# Hapus GRIB mentah agar ruang disk lega untuk simulasi 3 domain
+rm -rf "${GFS_DIR}"
+
 echo ">>> Menjalankan metgrid.exe..."
 mpirun --allow-run-as-root -np "${NP}" ./metgrid.exe
 
-# Ambil 1 file met_em pertama agar ncdump tidak error banyak argumen
 FIRST_MET=$(ls -1 met_em.d01.*.nc | head -n 1)
 MET_LEVELS=$(ncdump -h "${FIRST_MET}" | awk '/num_metgrid_levels =/ {val=$3} END {print val}')
 echo ">>> Terdeteksi num_metgrid_levels = ${MET_LEVELS}"
@@ -94,7 +120,6 @@ cp "${WORK_DIR}/config/namelist.input" ./namelist.input
 sed -i 's/\r$//' namelist.input
 printf "\n" >> namelist.input
 
-# Update tanggal & jumlah level metgrid di namelist.input
 sed -i -E "s|^(\s*start_year\s*=).*|\1 ${START_Y}, ${START_Y}, ${START_Y},|" namelist.input
 sed -i -E "s|^(\s*start_month\s*=).*|\1 ${START_M}, ${START_M}, ${START_M},|" namelist.input
 sed -i -E "s|^(\s*start_day\s*=).*|\1 ${START_D}, ${START_D}, ${START_D},|" namelist.input
@@ -116,6 +141,9 @@ mpirun --allow-run-as-root -np "${NP}" ./real.exe || {
     exit 1
 }
 
+# Bersihkan met_em WPS setelah wrfinput & wrfbdy terbentuk
+rm -f "${WPS_DIR}"/met_em.d*.nc "${WPS_DIR}"/FILE:*
+
 echo ">>> Menjalankan wrf.exe..."
 mpirun --allow-run-as-root -np "${NP}" ./wrf.exe || {
     echo "=== ERROR di wrf.exe (rsl.error.0000) ==="
@@ -126,6 +154,6 @@ mpirun --allow-run-as-root -np "${NP}" ./wrf.exe || {
 # ==============================================================================
 # 5. PINDAHKAN OUTPUT UNTUK POST-PROCESSING
 # ==============================================================================
-cp wrfout_d* "${OUTPUT_DIR}/"
+mv wrfout_d* "${OUTPUT_DIR}/"
 echo ">>> Selesai! File wrfout tersimpan di ${OUTPUT_DIR}:"
 ls -lh "${OUTPUT_DIR}"/wrfout_d*
