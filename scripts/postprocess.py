@@ -4,7 +4,7 @@ Post-processing Operasional WRF-v4 (Multi-Domain d01/d02/d03, High-Res WebP)
 Samarinda & Bandara APT Pranoto (WALS)
 - Jendela operasional +12j s/d +36j (otomatis melewati spin-up +00j..+11j dengan baseline hujan +11j)
 - Ekstraksi titik stasiun & profil vertikal (d03 terdalam) -> Supabase PostgreSQL
-- Render paralel 28 layer cuaca resolusi tinggi tiap 1 jam (d01, d02, d03) -> Supabase Storage
+- Render paralel layer cuaca resolusi tinggi + grid vektor partikel tiap 1 jam -> Supabase Storage
 - Pembersihan otomatis (auto-cleanup) baris DB lama & file Storage usang (zero-downtime)
 """
 
@@ -53,6 +53,7 @@ STORAGE_PREFIX = "latest"
 
 RENDER_PIXELS = 960
 FINE_GRID_TARGET = 300
+WIND_UV_MAX_GRID = 42
 UPLOAD_WORKERS = 10
 
 G_ACCEL = 9.80665
@@ -572,8 +573,47 @@ def extract_station_data(
 
 
 # ==============================================================================
-# ENGINE RENDER HIGH-RES WEBP (MULTI-CORE PARALLEL + BICUBIC SMOOTH)
+# ENGINE RENDER HIGH-RES WEBP & GRID VEKTOR PARTIKEL ANGIN
 # ==============================================================================
+def build_wind_uv_json_bytes(lat2d, lon2d, u10_ms, v10_ms, wind_levels):
+    """Kemaskan matriks komponen angin (U, V dalam knot) multi-level yang ringan untuk animasi partikel web."""
+    ny, nx = u10_ms.shape
+    gy = min(ny, WIND_UV_MAX_GRID)
+    gx = min(nx, WIND_UV_MAX_GRID)
+    zy = gy / float(ny)
+    zx = gx / float(nx)
+
+    def pack_uv(u_arr, v_arr):
+        u_clean = np.nan_to_num(u_arr, nan=0.0) * MS_TO_KT
+        v_clean = np.nan_to_num(v_arr, nan=0.0) * MS_TO_KT
+        if gy != ny or gx != nx:
+            u_res = zoom(u_clean, (zy, zx), order=1)
+            v_res = zoom(v_clean, (zy, zx), order=1)
+        else:
+            u_res = u_clean
+            v_res = v_clean
+        return {
+            "u": np.round(u_res, 1).ravel().tolist(),
+            "v": np.round(v_res, 1).ravel().tolist(),
+        }
+
+    levels_payload = {"10m": pack_uv(u10_ms, v10_ms)}
+    for lvl in WIND_UPPER_HPA:
+        u_l, v_l, _ = wind_levels[lvl]
+        levels_payload[str(lvl)] = pack_uv(u_l, v_l)
+
+    payload = {
+        "nx": int(gx),
+        "ny": int(gy),
+        "bounds": [
+            [round(float(lat2d.min()), 5), round(float(lon2d.min()), 5)],
+            [round(float(lat2d.max()), 5), round(float(lon2d.max()), 5)],
+        ],
+        "levels": levels_payload,
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
 def upsample_smooth(arr2d, factor, sigma=0.75, clip_min=None, clip_max=None):
     clean = np.nan_to_num(arr2d, nan=float(np.nanmean(arr2d)) if np.any(np.isfinite(arr2d)) else 0.0)
     if sigma > 0:
@@ -728,7 +768,7 @@ def render_highres_webp(
 
 
 def _render_worker(task):
-    """Fungsi pekerja top-level untuk ProcessPoolExecutor agar render 28 layer paralel."""
+    """Fungsi pekerja top-level untuk ProcessPoolExecutor agar render layer paralel."""
     (
         layer_id,
         lon2d,
@@ -825,7 +865,7 @@ def build_hourly_layers(ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfa
     # Isobar 0.5 hPa untuk D02/D03 agar gradien tekanan lokal Kalimantan terbaca, 1.0 hPa di D01
     isobar_step = 0.5 if dx_m <= 5000.0 else 1.0
 
-    # Susun spesifikasi render 28 layer:
+    # Susun spesifikasi render 28 layer utama + 6 raster dasar kecepatan angin bersih untuk mode Partikel:
     # (layer_id, arr2d, vmin, vmax, cmap_key, sigma, clip_min, vec_mode, uv_pair, c_step, alpha_mask2d)
     jobs = [
         ("rain_1h", rain_1h2d, 0.0, 50.0, "rain", 0.60, 0.0, None, None, None, None),
@@ -834,6 +874,7 @@ def build_hourly_layers(ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfa
         ("cape", cape2d, 200.0, 3200.0, "cape", 0.85, 0.0, None, None, None, None),
         ("wind_10m_stream", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, "stream", (u10, v10), None, None),
         ("wind_10m_barbs", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, "barbs", (u10, v10), None, None),
+        ("wind_10m_clean", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, None, None, None, None),
         ("vort_850", vort850, -14.0, 14.0, "vort", 0.85, None, "stream", (u850, v850), None, None),
         ("conv_850", conv850, -12.0, 12.0, "conv", 0.85, None, "stream", (u850, v850), None, None),
         ("llws", llws2d, 2.0, 26.0, "llws", 0.80, 0.0, None, None, None, None),
@@ -851,8 +892,9 @@ def build_hourly_layers(ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfa
         vmax_w = 60.0 if lvl == 200 else 30.0
         jobs.append((f"wind_{lvl}_stream", spd_l, 0.0, vmax_w, "wind", 0.75, 0.0, "stream", (u_l, v_l), None, None))
         jobs.append((f"wind_{lvl}_barbs", spd_l, 0.0, vmax_w, "wind", 0.75, 0.0, "barbs", (u_l, v_l), None, None))
+        jobs.append((f"wind_{lvl}_clean", spd_l, 0.0, vmax_w, "wind", 0.75, 0.0, None, None, None, None))
 
-    return rain_total2d, mdbz2d, ctt2d, has_cld2d, jobs
+    return rain_total2d, mdbz2d, ctt2d, has_cld2d, jobs, (u10, v10, wind_levels)
 
 
 # ==============================================================================
@@ -1074,8 +1116,17 @@ def main():
                 if dom == max_dom and fhour not in published_fhours:
                     published_fhours.append(fhour)
 
-                rain_total2d, mdbz2d, ctt2d, has_cld2d, render_jobs = build_hourly_layers(
+                rain_total2d, mdbz2d, ctt2d, has_cld2d, render_jobs, wind_uv_pack = build_hourly_layers(
                     ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfac2d
+                )
+
+                # Upload grid vektor (U, V) ringan untuk animasi partikel angin di peta Dashboard
+                u10_uv, v10_uv, wind_levels_uv = wind_uv_pack
+                uv_json_bytes = build_wind_uv_json_bytes(lat2d, lon2d, u10_uv, v10_uv, wind_levels_uv)
+                uv_rel_path = f"{STORAGE_PREFIX}/{dom_key}/wind_uv_f{fh_str}.json"
+                valid_storage_paths.add(uv_rel_path)
+                domain_upload_futures.append(
+                    uploader.submit(upload_bytes_retry, sb, uv_rel_path, uv_json_bytes, "application/json")
                 )
 
                 if dom == max_dom and station_ij is not None:
@@ -1101,7 +1152,7 @@ def main():
 
                 prev_rain2d = rain_total2d.copy()
 
-                # Render 28 layer secara paralel di semua core CPU lalu antrekan ke thread uploader
+                # Render layer secara paralel di semua core CPU lalu antrekan ke thread uploader
                 worker_tasks = [
                     (
                         layer_id,
