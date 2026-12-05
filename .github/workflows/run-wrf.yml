@@ -57,7 +57,7 @@ jobs:
       - name: 6. Install Library Post-Processing
         run: |
           pip install --no-cache-dir \
-            xarray netCDF4 numpy scipy matplotlib metpy supabase
+            xarray netCDF4 numpy scipy matplotlib pillow metpy supabase
 
       - name: 7. Ekstrak Data Forecaster & Upload ke Supabase
         env:
