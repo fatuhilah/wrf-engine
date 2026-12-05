@@ -33,19 +33,19 @@
  starting_time_step                  = -1,  -1,  -1,
  max_time_step                       = 54,  18,  6,
  min_time_step                       = 18,  6,   2,
- max_dom                             = 2,      ! Ubah ke 3 di Fase 3 (1 km)
- e_we                                = 52,  46,  37,
- e_sn                                = 52,  46,  37,
+ max_dom                             = 3,
+ e_we                                = 90,  82,  67,
+ e_sn                                = 90,  82,  67,
  e_vert                              = 38,  38,  38,
  p_top_requested                     = 5000,
- num_metgrid_levels                  = 34,     ! Sesuaikan dengan file met_em GFS
+ num_metgrid_levels                  = 34,
  num_metgrid_soil_levels             = 4,
  dx                                  = 9000, 3000, 1000,
  dy                                  = 9000, 3000, 1000,
  grid_id                             = 1,   2,   3,
  parent_id                           = 0,   1,   2,
- i_parent_start                      = 1,   19,  17,
- j_parent_start                      = 1,   19,  17,
+ i_parent_start                      = 1,   32,  30,
+ j_parent_start                      = 1,   32,  30,
  parent_grid_ratio                   = 1,   3,   3,
  parent_time_step_ratio              = 1,   3,   3,
  feedback                            = 1,
@@ -54,8 +54,8 @@
 
 &physics
  physics_suite                       = 'tropical',
- cu_physics                          = 16,  0,   0,  ! Matikan cumulus di 3 km & 1 km
- radt                                = 9,   3,   1,
+ cu_physics                          = 16,  0,   0,
+ radt                                = 9,   9,   9,
  bldt                                = 0,   0,   0,
  cudt                                = 0,   0,   0,
  icloud                              = 1,
