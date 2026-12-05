@@ -14,36 +14,36 @@ GFS_DIR="/tmp/gfs_data"
 OUTPUT_DIR="${WORK_DIR}/output"
 
 INIT_CYCLE="${INIT_CYCLE:-auto}"
-FORECAST_HOURS=30
+FORECAST_HOURS=36
 NP="$(nproc)"
 
 # ==============================================================================
-# 1. DETEKSI OTOMATIS TANGGAL & CYCLE GFS TERBARU (00, 06, 12, 18 UTC)
+# 1. DETEKSI OTOMATIS TANGGAL & CYCLE GFS (SKEMA SPIN-UP 12 JAM: +12J S/D +36J)
 # ==============================================================================
 NOW_EPOCH=$(date -u +%s)
 CUR_UTC_MIN=$(( 10#$(date -u -d "@${NOW_EPOCH}" +%H) * 60 + 10#$(date -u -d "@${NOW_EPOCH}" +%M) ))
 
 if [[ "${INIT_CYCLE}" == "auto" || -z "${INIT_CYCLE}" ]]; then
-    if (( CUR_UTC_MIN >= 1320 )); then
-        # >= 22:00 UTC (06:00 WITA) -> GFS 18Z hari ini sudah siap
-        TARGET_EPOCH="${NOW_EPOCH}"
-        INIT_CYCLE="18"
-    elif (( CUR_UTC_MIN >= 960 )); then
-        # 16:00 s/d 21:59 UTC (00:00 s/d 05:59 WITA) -> GFS 12Z hari ini sudah siap
+    if (( CUR_UTC_MIN >= 1260 )); then
+        # >= 21:00 UTC (05:00 WITA) -> pakai GFS 12Z hari ini (tayang 00Z H+1 s/d 00Z H+2)
         TARGET_EPOCH="${NOW_EPOCH}"
         INIT_CYCLE="12"
-    elif (( CUR_UTC_MIN >= 600 )); then
-        # 10:00 s/d 15:59 UTC (18:00 s/d 23:59 WITA) -> GFS 06Z hari ini sudah siap
+    elif (( CUR_UTC_MIN >= 900 )); then
+        # 15:00 s/d 20:59 UTC (23:00 s/d 04:59 WITA) -> pakai GFS 06Z hari ini (tayang 18Z s/d 18Z H+1)
         TARGET_EPOCH="${NOW_EPOCH}"
         INIT_CYCLE="06"
-    elif (( CUR_UTC_MIN >= 240 )); then
-        # 04:00 s/d 09:59 UTC (12:00 s/d 17:59 WITA) -> GFS 00Z hari ini sudah siap
+    elif (( CUR_UTC_MIN >= 540 )); then
+        # 09:00 s/d 14:59 UTC (17:00 s/d 22:59 WITA) -> pakai GFS 00Z hari ini (tayang 12Z s/d 12Z H+1)
         TARGET_EPOCH="${NOW_EPOCH}"
         INIT_CYCLE="00"
-    else
-        # 00:00 s/d 03:59 UTC (08:00 s/d 11:59 WITA) -> pakai GFS 18Z kemarin
+    elif (( CUR_UTC_MIN >= 180 )); then
+        # 03:00 s/d 08:59 UTC (11:00 s/d 16:59 WITA) -> pakai GFS 18Z kemarin (tayang 06Z s/d 06Z H+1)
         TARGET_EPOCH=$(( NOW_EPOCH - 86400 ))
         INIT_CYCLE="18"
+    else
+        # 00:00 s/d 02:59 UTC (08:00 s/d 10:59 WITA) -> pakai GFS 12Z kemarin (tayang 00Z s/d 00Z H+1)
+        TARGET_EPOCH=$(( NOW_EPOCH - 86400 ))
+        INIT_CYCLE="12"
     fi
 else
     # Pengaman jika user klik manual '00', '06', '12', atau '18' sebelum jam rilis NOAA (~+4 jam)

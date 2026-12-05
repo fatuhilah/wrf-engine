@@ -2,7 +2,7 @@
 """
 Post-processing Operasional WRF-v4 (Multi-Domain d01/d02/d03, High-Res WebP)
 Samarinda & Bandara APT Pranoto (WALS)
-- Jendela operasional +06j s/d +30j (otomatis melewati spin-up +00j..+05j dengan baseline hujan +05j)
+- Jendela operasional +12j s/d +36j (otomatis melewati spin-up +00j..+11j dengan baseline hujan +11j)
 - Ekstraksi titik stasiun & profil vertikal (d03 terdalam) -> Supabase PostgreSQL
 - Render paralel 28 layer cuaca resolusi tinggi tiap 1 jam (d01, d02, d03) -> Supabase Storage
 - Pembersihan otomatis (auto-cleanup) baris DB lama & file Storage usang (zero-downtime)
@@ -965,9 +965,12 @@ def main():
     init_dt = ref_times[0]
     max_avail_fhour = int(round((ref_times[-1] - init_dt).total_seconds() / 3600.0))
 
-    # Jika output simulasi >= 30 jam, gunakan jendela operasional +06j s/d +30j (lewati spin-up +00j..+05j)
-    # Jika kurang dari 30 jam (misal uji lokal 24 jam), fallback aman ke +00j s/d max_avail_fhour
-    if max_avail_fhour >= 30:
+    # Jika output simulasi >= 36 jam, gunakan jendela operasional +12j s/d +36j (lewati spin-up +00j..+11j)
+    # Jika 30..35 jam, fallback ke +06j s/d +30j; jika < 30 jam, fallback aman ke +00j s/d max_avail_fhour
+    if max_avail_fhour >= 36:
+        start_fhour = 12
+        end_fhour = 36
+    elif max_avail_fhour >= 30:
         start_fhour = 6
         end_fhour = 30
     else:
@@ -1051,7 +1054,7 @@ def main():
             for t_idx, valid_dt in enumerate(times):
                 fhour = int(round((valid_dt - init_dt).total_seconds() / 3600.0))
 
-                # Lewati jam spin-up awal, tetapi rekam baseline hujan di (start_fhour - 1) misal +05j
+                # Lewati jam spin-up awal, tetapi rekam baseline hujan di (start_fhour - 1) misal +11j
                 if fhour < start_fhour:
                     if fhour == start_fhour - 1:
                         ds_prev = ds.isel(Time=t_idx)
