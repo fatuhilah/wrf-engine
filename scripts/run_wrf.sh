@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# KONFIGURASI PATH DI DALAM DOCKER (Sesuaikan dengan Docker image WRF v4 kamu)
+# ==============================================================================
+WPS_DIR="${WPS_DIR:-/wrf/WPS}"
+WRF_RUN_DIR="${WRF_RUN_DIR:-/wrf/WRF/run}"
+WORK_DIR="/work"
+GFS_DIR="/tmp/gfs_data"
+OUTPUT_DIR="${WORK_DIR}/output"
+
+INIT_CYCLE="${INIT_CYCLE:-00}"
+FORECAST_HOURS=24
+NP="$(nproc)" # Umumnya 4 core di runner gratis GitHub Actions
+
+# ==============================================================================
+# 1. HITUNG TANGGAL START & END (UTC)
+# ==============================================================================
+START_Y=$(date -u +%Y)
+START_M=$(date -u +%m)
+START_D=$(date -u +%d)
+START_YMD="${START_Y}${START_M}${START_D}"
+
+BASE_UTC="${START_Y}-${START_M}-${START_D} ${INIT_CYCLE}:00:00 UTC"
+END_Y=$(date -u -d "${BASE_UTC} + ${FORECAST_HOURS} hours" +%Y)
+END_M=$(date -u -d "${BASE_UTC} + ${FORECAST_HOURS} hours" +%m)
+END_D=$(date -u -d "${BASE_UTC} + ${FORECAST_HOURS} hours" +%d)
+END_H=$(date -u -d "${BASE_UTC} + ${FORECAST_HOURS} hours" +%H)
+
+START_STR="${START_Y}-${START_M}-${START_D}_${INIT_CYCLE}:00:00"
+END_STR="${END_Y}-${END_M}-${END_D}_${END_H}:00:00"
+
+echo ">>> Memulai run WRF: ${START_STR} hingga ${END_STR} (${NP} core)"
+
+# ==============================================================================
+# 2. DOWNLOAD GFS 0.25 DERAJAT (SUBSET KALIMANTAN VIA NOAA NOMADS)
+# ==============================================================================
+mkdir -p "${GFS_DIR}" "${OUTPUT_DIR}"
+echo ">>> Mengunduh data GFS 0.25° untuk wilayah Kalimantan..."
+
+# Bounding box longgar mengelilingi d01 Kaltim: lon 108..126, lat -10..8
+for fh in $(seq -w 0 3 "${FORECAST_HOURS}"); do
+    FH3=$(printf "%03d" $((10#$fh)))
+    FILE_NAME="gfs.t${INIT_CYCLE}z.pgrb2.0p25.f${FH3}"
+    URL="https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?file=${FILE_NAME}&all_lev=on&all_var=on&subregion=&leftlon=108&rightlon=126&toplat=8&bottomlat=-10&dir=%2Fgfs.${START_YMD}%2F${INIT_CYCLE}%2Fatmos"
+
+    echo "    Download ${FILE_NAME}..."
+    curl -fSL --retry 5 --retry-delay 15 -o "${GFS_DIR}/${FILE_NAME}" "${URL}"
+done
+
+# ==============================================================================
+# 3. SIAPKAN WPS (UPDATE TANGGAL NAMELIST.WPS & SALIN GEO_EM)
+# ==============================================================================
+cd "${WPS_DIR}"
+rm -f FILE:* PFILE:* GRIBFILE.* met_em.d* geo_em.d*
+
+cp "${WORK_DIR}/config/namelist.wps" ./namelist.wps
+cp "${WORK_DIR}"/geogrid/geo_em.d*.nc ./
+
+# Update start_date & end_date secara otomatis
+sed -i -E "s|^(\s*start_date\s*=).*|\1 '${START_STR}','${START_STR}','${START_STR}',|" namelist.wps
+sed -i -E "s|^(\s*end_date\s*=).*|\1 '${END_STR}','${END_STR}','${END_STR}',|" namelist.wps
+
+# Link Vtable GFS dan file GRIB2
+ln -sf ungrib/Variable_Tables/Vtable.GFS ./Vtable
+./link_grib.csh "${GFS_DIR}/gfs.t${INIT_CYCLE}z.pgrb2.0p25.f*"
+
+echo ">>> Menjalankan ungrib.exe..."
+./ungrib.exe
+
+echo ">>> Menjalankan metgrid.exe..."
+./metgrid.exe
+
+# Deteksi jumlah level vertikal GFS dari met_em agar real.exe tidak error
+MET_LEVELS=$(ncdump -h met_em.d01.*.nc | grep -m1 "num_metgrid_levels =" | awk '{print $3}')
+echo ">>> Terdeteksi num_metgrid_levels = ${MET_LEVELS}"
+
+# ==============================================================================
+# 4. SIAPKAN WRF (UPDATE NAMELIST.INPUT, REAL.EXE, & WRF.EXE)
+# ==============================================================================
+cd "${WRF_RUN_DIR}"
+rm -f met_em.d* wrfinput_d* wrfbdy_d* wrfout_d* rsl.*
+
+ln -sf "${WPS_DIR}"/met_em.d*.nc ./
+cp "${WORK_DIR}/config/namelist.input" ./namelist.input
+
+# Update tanggal & jumlah level metgrid di namelist.input
+sed -i -E "s|^(\s*start_year\s*=).*|\1 ${START_Y}, ${START_Y}, ${START_Y},|" namelist.input
+sed -i -E "s|^(\s*start_month\s*=).*|\1 ${START_M}, ${START_M}, ${START_M},|" namelist.input
+sed -i -E "s|^(\s*start_day\s*=).*|\1 ${START_D}, ${START_D}, ${START_D},|" namelist.input
+sed -i -E "s|^(\s*start_hour\s*=).*|\1 ${INIT_CYCLE}, ${INIT_CYCLE}, ${INIT_CYCLE},|" namelist.input
+
+sed -i -E "s|^(\s*end_year\s*=).*|\1 ${END_Y}, ${END_Y}, ${END_Y},|" namelist.input
+sed -i -E "s|^(\s*end_month\s*=).*|\1 ${END_M}, ${END_M}, ${END_M},|" namelist.input
+sed -i -E "s|^(\s*end_day\s*=).*|\1 ${END_D}, ${END_D}, ${END_D},|" namelist.input
+sed -i -E "s|^(\s*end_hour\s*=).*|\1 ${END_H}, ${END_H}, ${END_H},|" namelist.input
+
+if [[ -n "${MET_LEVELS}" ]]; then
+    sed -i -E "s|^(\s*num_metgrid_levels\s*=).*|\1 ${MET_LEVELS},|" namelist.input
+fi
+
+echo ">>> Menjalankan real.exe..."
+mpirun --allow-run-as-root -np "${NP}" ./real.exe
+
+echo ">>> Menjalankan wrf.exe..."
+mpirun --allow-run-as-root -np "${NP}" ./wrf.exe
+
+# ==============================================================================
+# 5. PINDAHKAN OUTPUT UNTUK POST-PROCESSING
+# ==============================================================================
+cp wrfout_d* "${OUTPUT_DIR}/"
+echo ">>> Selesai! File wrfout tersimpan di ${OUTPUT_DIR}:"
+ls -lh "${OUTPUT_DIR}"/wrfout_d*

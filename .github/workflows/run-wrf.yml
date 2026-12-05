@@ -1,0 +1,60 @@
+name: Daily WRF-v4 Samarinda Run
+
+on:
+  schedule:
+    # Jalan otomatis setiap hari pukul 04:30 UTC (12:30 WITA) untuk cycle GFS 00 UTC
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      init_cycle:
+        description: "GFS Cycle UTC (00 atau 12)"
+        required: false
+        default: "00"
+
+jobs:
+  run-wrf-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330 # Pengaman di bawah batas 6 jam runner gratis
+
+    env:
+      # Ganti dengan image Docker WRF v4 pilihanmu (verifikasi tag & path WPS/WRF di dalamnya)
+      WRF_DOCKER_IMAGE: ghcr.io/your-org/wrf-v4-docker:latest
+      INIT_CYCLE: ${{ github.event.inputs.init_cycle || '00' }}
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Siapkan Folder Output & Izin Skrip
+        run: |
+          mkdir -p output
+          chmod +x scripts/run_wrf.sh
+
+      - name: 3. Jalankan Simulasi WRF v4 di dalam Docker
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -e INIT_CYCLE="${INIT_CYCLE}" \
+            "${WRF_DOCKER_IMAGE}" \
+            /bin/bash /work/scripts/run_wrf.sh
+
+      - name: 4. Setup Python untuk Post-Processing
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 5. Install Library Post-Processing
+        run: |
+          pip install --no-cache-dir \
+            xarray netCDF4 numpy scipy matplotlib metpy supabase
+
+      - name: 6. Ekstrak Data Forecaster & Upload ke Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          python scripts/postprocess.py --output-dir ./output
+
+      - name: 7. Bersihkan File wrfout Mentah
+        if: always()
+        run: rm -rf ./output/wrfout_*
