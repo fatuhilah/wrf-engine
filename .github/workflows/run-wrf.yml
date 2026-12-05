@@ -11,26 +11,37 @@ on:
         required: false
         default: "00"
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
   run-wrf-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 330 # Pengaman di bawah batas 6 jam runner gratis
+    timeout-minutes: 330
 
     env:
-      # Ganti dengan image Docker WRF v4 pilihanmu (verifikasi tag & path WPS/WRF di dalamnya)
-      WRF_DOCKER_IMAGE: ghcr.io/your-org/wrf-v4-docker:latest
+      WRF_DOCKER_IMAGE: ghcr.io/fatuhilah/wrf-v4:latest
       INIT_CYCLE: ${{ github.event.inputs.init_cycle || '00' }}
 
     steps:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 2. Siapkan Folder Output & Izin Skrip
+      - name: 2. Login ke GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 3. Siapkan Folder Output & Bersihkan Format CRLF Windows
         run: |
           mkdir -p output
+          sed -i 's/\r$//' scripts/run_wrf.sh config/namelist.wps config/namelist.input
           chmod +x scripts/run_wrf.sh
 
-      - name: 3. Jalankan Simulasi WRF v4 di dalam Docker
+      - name: 4. Jalankan Simulasi WRF v4 di dalam Docker
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
@@ -38,23 +49,23 @@ jobs:
             "${WRF_DOCKER_IMAGE}" \
             /bin/bash /work/scripts/run_wrf.sh
 
-      - name: 4. Setup Python untuk Post-Processing
+      - name: 5. Setup Python untuk Post-Processing
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: 5. Install Library Post-Processing
+      - name: 6. Install Library Post-Processing
         run: |
           pip install --no-cache-dir \
             xarray netCDF4 numpy scipy matplotlib metpy supabase
 
-      - name: 6. Ekstrak Data Forecaster & Upload ke Supabase
+      - name: 7. Ekstrak Data Forecaster & Upload ke Supabase
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
           python scripts/postprocess.py --output-dir ./output
 
-      - name: 7. Bersihkan File wrfout Mentah
+      - name: 8. Bersihkan File wrfout Mentah
         if: always()
-        run: rm -rf ./output/wrfout_*
+        run: sudo rm -rf ./output/wrfout_*

@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     WRF_DIR=/wrf/WRF \
     WPS_DIR=/wrf/WPS \
     WRF_RUN_DIR=/wrf/WRF/run \
-    LD_LIBRARY_PATH=/wrf/WPS/grib2/lib:/usr/local/netcdf/lib \
+    LD_LIBRARY_PATH=/usr/local/netcdf/lib \
     OMPI_ALLOW_RUN_AS_ROOT=1 \
     OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 \
     OMPI_MCA_rmaps_base_oversubscribe=1
@@ -37,17 +37,20 @@ RUN git clone --depth 1 --branch ${WRF_VERSION} --recurse-submodules \
     && ./compile -j "$(nproc)" em_real \
     && ls -lh main/real.exe main/wrf.exe
 
-# 4. Clone & Compile WPS v4 (opsi 3 + hapus flag MPICH di OpenMPI + flag GCC 11)
+# 4. Clone & Compile WPS v4 (opsi 2 = gfortran dmpar saat pakai --build-grib2-libs)
 RUN git clone --depth 1 --branch ${WPS_VERSION} --recurse-submodules \
       https://github.com/wrf-model/WPS.git /wrf/WPS \
     && cd /wrf/WPS \
-    && printf "3\n" | ./configure --build-grib2-libs \
+    && printf "2\n" | ./configure --build-grib2-libs \
     && sed -i -E 's/-f90=\S+//g; s/-cc=\S+//g' configure.wps \
     && (grep -q "fallow-argument-mismatch" configure.wps || \
         sed -i -E 's/^(FFLAGS\s*=.*)/\1 -fallow-argument-mismatch -fallow-invalid-boz/; s/^(F77FLAGS\s*=.*)/\1 -fallow-argument-mismatch -fallow-invalid-boz/' configure.wps) \
+    && grep -E "^(SFC|SCC|DM_FC|DM_CC)\s*=" configure.wps \
     && ./compile > compile_wps.log 2>&1 \
-    && (ls -lh geogrid/src/geogrid.exe ungrib/src/ungrib.exe metgrid/src/metgrid.exe || \
-        (grep -iE "(error:|fatal|undefined reference|cannot find)" compile_wps.log | tail -n 40 | sed 's/^/::error::/' && tail -n 80 compile_wps.log && exit 1))
+    && (ls -lh geogrid.exe ungrib.exe metgrid.exe || \
+        (grep -iE "(error:|fatal|undefined reference|cannot find|No such file)" compile_wps.log | tail -n 40 && tail -n 80 compile_wps.log && exit 1)) \
+    && find /wrf/WPS -name "*.so*" -exec dirname {} \; | sort -u > /etc/ld.so.conf.d/wps.conf \
+    && ldconfig
 
 WORKDIR /work
 CMD ["/bin/bash"]
