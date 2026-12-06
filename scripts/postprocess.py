@@ -4,7 +4,7 @@ Post-processing Operasional WRF-v4 (Multi-Domain d01/d02/d03, High-Res WebP)
 Samarinda & Bandara APT Pranoto (WALS)
 - Jendela operasional +12j s/d +36j (otomatis melewati spin-up +00j..+11j dengan baseline hujan +11j)
 - Ekstraksi titik stasiun & profil vertikal (d03 terdalam) -> Supabase PostgreSQL
-- Render paralel layer cuaca resolusi tinggi + grid vektor partikel tiap 1 jam -> Supabase Storage
+- Render paralel layer cuaca resolusi tinggi + grid Potensi Awan Hujan + vektor partikel -> Supabase Storage
 - Pembersihan otomatis (auto-cleanup) baris DB lama & file Storage usang (zero-downtime)
 """
 
@@ -337,6 +337,74 @@ def compute_fast_2d_cape(p_pa, t_c, qv, stride=6):
     return np.clip(fine, 0.0, None)
 
 
+def compute_cloud_growth_potential_2d(
+    ds_t,
+    p_hpa_3d,
+    rh_850,
+    rh_700,
+    cape2d,
+    conv850,
+    mdbz2d,
+    ctt2d,
+    ctt_alpha2d,
+    has_cld2d,
+    rain_1h2d,
+):
+    """
+    Hitung Indeks Potensi Pertumbuhan Awan Hujan (0 - 100%) untuk Darat + Laut:
+    - < 50%     : Potensi Rendah (Transparan)
+    - 50% - 70% : Potensi Sedang (Oranye)
+    - > 70%     : Potensi Tinggi (Hijau Tua)
+    """
+    # 1. Skor kelembapan lapisan pertumbuhan kumulus (850 - 700 hPa)
+    rh_mid = 0.55 * rh_850 + 0.45 * rh_700
+    s_rh = np.clip((rh_mid - 55.0) / 35.0, 0.0, 1.0)
+
+    # 2. Skor tutupan/kondensat awan konvektif & pertumbuhan puncak dingin
+    if "CLDFRA" in ds_t:
+        cldfra = ds_t["CLDFRA"].values
+        conv_layer_mask = (p_hpa_3d <= 880.0) & (p_hpa_3d >= 250.0)
+        cld_conv = np.max(np.where(conv_layer_mask, cldfra, 0.0), axis=0)
+    else:
+        cld_conv = ctt_alpha2d
+
+    cold_top = np.where(has_cld2d, np.clip((-ctt2d - 5.0) / 50.0, 0.0, 1.0) * ctt_alpha2d, 0.0)
+    refl_part = np.clip((mdbz2d - 10.0) / 28.0, 0.0, 1.0)
+    s_cld = np.maximum.reduce([0.75 * cld_conv + 0.25 * cold_top, cold_top, refl_part])
+    s_cld = np.clip(s_cld, 0.0, 1.0)
+
+    # 3. Skor labilitas termodinamika (MCAPE)
+    s_cape = np.clip((cape2d - 250.0) / 1550.0, 0.0, 1.0)
+
+    # 4. Skor pemicu angkatan dinamis (Konvergensi 850 hPa & kecepatan vertikal W)
+    w_max2d = np.max(ds_t["W"].values, axis=0) if "W" in ds_t else np.zeros_like(rh_850)
+    s_lift = np.maximum(
+        np.clip(conv850 / 8.0, 0.0, 1.0),
+        np.clip(w_max2d / 1.5, 0.0, 1.0),
+    )
+
+    # Komposit tertimbang (0 - 100%)
+    pot_pct = 100.0 * (0.38 * s_rh + 0.30 * s_cld + 0.18 * s_cape + 0.14 * s_lift)
+
+    # Redam potensi semu jika kolom menengah sangat kering dan belum ada sel radar
+    dry_Suppress = np.where((rh_mid < 58.0) & (mdbz2d < 15.0), np.clip((rh_mid - 38.0) / 20.0, 0.25, 1.0), 1.0)
+    pot_pct = pot_pct * dry_Suppress
+
+    # Pastikan sel Cb / awan hujan aktif otomatis masuk kategori Potensi Tinggi (> 70%)
+    active_cb_pct = np.where(
+        (mdbz2d >= 28.0) | (rain_1h2d >= 1.5),
+        75.0 + np.clip(mdbz2d - 28.0, 0.0, 22.0),
+        0.0,
+    )
+    cold_deep_pct = np.where(
+        has_cld2d & (ctt2d <= -35.0) & (rh_mid >= 72.0),
+        72.0 + np.clip((-35.0 - ctt2d) * 0.5, 0.0, 23.0),
+        0.0,
+    )
+
+    return np.clip(np.maximum.reduce([pot_pct, active_cb_pct, cold_deep_pct]), 0.0, 100.0).astype(np.float32)
+
+
 # ==============================================================================
 # EKSTRAKSI DATA TITIK STASIUN & SOUNDING (DARI DOMAIN TERDALAM)
 # ==============================================================================
@@ -573,7 +641,7 @@ def extract_station_data(
 
 
 # ==============================================================================
-# ENGINE RENDER HIGH-RES WEBP & GRID VEKTOR PARTIKEL ANGIN
+# ENGINE RENDER HIGH-RES WEBP, GRID POTENSI AWAN & VEKTOR PARTIKEL ANGIN
 # ==============================================================================
 def build_wind_uv_json_bytes(lat2d, lon2d, u10_ms, v10_ms, wind_levels):
     """Kemaskan matriks komponen angin (U, V dalam knot) multi-level yang ringan untuk animasi partikel web."""
@@ -614,6 +682,52 @@ def build_wind_uv_json_bytes(lat2d, lon2d, u10_ms, v10_ms, wind_levels):
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+def render_cloud_pot_grid_webp(scalar2d):
+    """
+    Render kotak grid diskrit tajam (Darat + Laut) untuk Potensi Pertumbuhan Awan Hujan:
+    - > 70%     : Hijau Tua (#1b5e3a)
+    - 50% - 70% : Oranye (#f59e0b)
+    - < 50%     : Transparan penuh
+    """
+    ny, nx = scalar2d.shape
+    h_px = RENDER_PIXELS
+    w_px = RENDER_PIXELS
+    rgba = np.zeros((h_px, w_px, 4), dtype=np.uint8)
+
+    clean = np.nan_to_num(scalar2d, nan=0.0)
+    active_mask = clean >= 50.0
+
+    if np.any(active_mask):
+        high_mask = clean > 70.0
+        x_edges = np.linspace(0, w_px, nx + 1).round().astype(int)
+        y_edges = np.linspace(0, h_px, ny + 1).round().astype(int)
+
+        border_rgba = np.array([15, 23, 42, 125], dtype=np.uint8)
+        high_rgba = np.array([27, 94, 58, 232], dtype=np.uint8)    # Potensi Tinggi (> 70%)
+        med_rgba = np.array([245, 158, 11, 226], dtype=np.uint8)   # Potensi Sedang (50% - 70%)
+
+        for j, i in np.argwhere(active_mask):
+            x0, x1 = x_edges[i], x_edges[i + 1]
+            y0, y1 = h_px - y_edges[j + 1], h_px - y_edges[j]
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            rgba[y0:y1, x0:x1] = high_rgba if high_mask[j, i] else med_rgba
+
+            # Garis grid 1px seragam di sekeliling sel aktif
+            rgba[y0, x0:x1] = border_rgba
+            rgba[y0:y1, x0] = border_rgba
+            if i == nx - 1 or not active_mask[j, i + 1]:
+                rgba[y0:y1, x1 - 1] = border_rgba
+            if j == 0 or not active_mask[j - 1, i]:
+                rgba[y1 - 1, x0:x1] = border_rgba
+
+    img = Image.fromarray(rgba, mode="RGBA")
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", lossless=True, method=1)
+    return buf.getvalue()
+
+
 def upsample_smooth(arr2d, factor, sigma=0.75, clip_min=None, clip_max=None):
     clean = np.nan_to_num(arr2d, nan=float(np.nanmean(arr2d)) if np.any(np.isfinite(arr2d)) else 0.0)
     if sigma > 0:
@@ -638,6 +752,9 @@ def render_highres_webp(
     contour_step=None,    # 1.0 hPa di D01, 0.5 hPa di D02/D03
     alpha_mask2d=None,    # Masker transparansi awan (khusus CTT agar tepi mulus tanpa halo)
 ):
+    if cmap_key == "cloud_pot_grid":
+        return render_cloud_pot_grid_webp(scalar2d)
+
     ny, nx = scalar2d.shape
     lon_min, lon_max = float(lon2d.min()), float(lon2d.max())
     lat_min, lat_max = float(lat2d.min()), float(lat2d.max())
@@ -862,15 +979,30 @@ def build_hourly_layers(ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfa
     vort850 = vort850.astype(np.float32)
     conv850 = conv850.astype(np.float32)
 
+    cloud_pot2d = compute_cloud_growth_potential_2d(
+        ds_t=ds_t,
+        p_hpa_3d=p_hpa,
+        rh_850=rh_levels[850],
+        rh_700=rh_levels[700],
+        cape2d=cape2d,
+        conv850=conv850,
+        mdbz2d=mdbz2d,
+        ctt2d=ctt2d,
+        ctt_alpha2d=ctt_alpha2d,
+        has_cld2d=has_cld2d,
+        rain_1h2d=rain_1h2d,
+    )
+
     # Isobar 0.5 hPa untuk D02/D03 agar gradien tekanan lokal Kalimantan terbaca, 1.0 hPa di D01
     isobar_step = 0.5 if dx_m <= 5000.0 else 1.0
 
-    # Susun spesifikasi render 28 layer utama + 6 raster dasar kecepatan angin bersih untuk mode Partikel:
+    # Susun spesifikasi render layer utama + Potensi Awan Hujan + raster dasar partikel angin:
     # (layer_id, arr2d, vmin, vmax, cmap_key, sigma, clip_min, vec_mode, uv_pair, c_step, alpha_mask2d)
     jobs = [
         ("rain_1h", rain_1h2d, 0.0, 50.0, "rain", 0.60, 0.0, None, None, None, None),
         ("rain_acc", rain_acc2d, 0.0, 100.0, "rain_acc", 0.65, 0.0, None, None, None, None),
         ("mdbz", mdbz2d, 10.0, 60.0, "mdbz", 0.55, 0.0, None, None, None, None),
+        ("cloud_pot", cloud_pot2d, 50.0, 100.0, "cloud_pot_grid", 0.0, 0.0, None, None, None, None),
         ("cape", cape2d, 200.0, 3200.0, "cape", 0.85, 0.0, None, None, None, None),
         ("wind_10m_stream", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, "stream", (u10, v10), None, None),
         ("wind_10m_barbs", wspd10_kt, 0.0, 30.0, "wind", 0.75, 0.0, "barbs", (u10, v10), None, None),
