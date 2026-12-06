@@ -5,7 +5,7 @@ Samarinda & Bandara APT Pranoto (WALS)
 - Jendela operasional +12j s/d +36j (otomatis melewati spin-up +00j..+11j dengan baseline hujan +11j)
 - Ekstraksi titik stasiun & profil vertikal (d03 terdalam) -> Supabase PostgreSQL
 - Render paralel layer cuaca resolusi tinggi + grid Potensi Awan Hujan + vektor partikel -> Supabase Storage
-- Pembersihan otomatis (auto-cleanup) baris DB lama & file Storage usang (zero-downtime)
+- Koneksi upload terisolasi per-thread dengan auto-reconnect & pembersihan otomatis (zero-downtime)
 """
 
 import argparse
@@ -15,6 +15,8 @@ import io
 import json
 import multiprocessing
 import os
+import random
+import threading
 import time
 import warnings
 from datetime import datetime, timezone
@@ -54,13 +56,15 @@ STORAGE_PREFIX = "latest"
 RENDER_PIXELS = 960
 FINE_GRID_TARGET = 300
 WIND_UV_MAX_GRID = 42
-UPLOAD_WORKERS = 10
+UPLOAD_WORKERS = 6
 
 G_ACCEL = 9.80665
 RD = 287.05
 CP = 1004.0
 MS_TO_KT = 1.943844
 M_TO_FT = 3.28084
+
+_THREAD_LOCAL = threading.local()
 
 
 # ==============================================================================
@@ -387,8 +391,12 @@ def compute_cloud_growth_potential_2d(
     pot_pct = 100.0 * (0.38 * s_rh + 0.30 * s_cld + 0.18 * s_cape + 0.14 * s_lift)
 
     # Redam potensi semu jika kolom menengah sangat kering dan belum ada sel radar
-    dry_Suppress = np.where((rh_mid < 58.0) & (mdbz2d < 15.0), np.clip((rh_mid - 38.0) / 20.0, 0.25, 1.0), 1.0)
-    pot_pct = pot_pct * dry_Suppress
+    dry_suppress = np.where(
+        (rh_mid < 58.0) & (mdbz2d < 15.0),
+        np.clip((rh_mid - 38.0) / 20.0, 0.25, 1.0),
+        1.0,
+    )
+    pot_pct = pot_pct * dry_suppress
 
     # Pastikan sel Cb / awan hujan aktif otomatis masuk kategori Potensi Tinggi (> 70%)
     active_cb_pct = np.where(
@@ -1030,12 +1038,23 @@ def build_hourly_layers(ds_t, prev_rain2d, spinup_rain_base2d, dx_m, dy_m, mapfa
 
 
 # ==============================================================================
-# SUPABASE UPLOAD PARALEL & AUTO-CLEANUP DATA LAMA
+# SUPABASE UPLOAD TERISOLASI PER-THREAD & AUTO-RECONNECT ANTI-PUTUS
 # ==============================================================================
-def upload_bytes_retry(sb, path, payload, content_type="image/webp", retries=3):
+def get_thread_sb(sb_url, sb_key, force_new=False):
+    """Buat 1 klien Supabase terisolasi per thread worker; buka soket baru bila terputus."""
+    client = getattr(_THREAD_LOCAL, "sb_client", None)
+    if client is None or force_new:
+        client = create_client(sb_url, sb_key)
+        _THREAD_LOCAL.sb_client = client
+    return client
+
+
+def upload_bytes_retry(sb_url, sb_key, path, payload, content_type="image/webp", retries=7):
+    """Upload tahan banting dengan klien per-thread, auto-reconnect, & exponential backoff."""
     for attempt in range(retries):
         try:
-            sb.storage.from_(STORAGE_BUCKET).upload(
+            sb_client = get_thread_sb(sb_url, sb_key, force_new=(attempt > 0))
+            sb_client.storage.from_(STORAGE_BUCKET).upload(
                 path=path,
                 file=payload,
                 file_options={"content-type": content_type, "upsert": "true"},
@@ -1044,7 +1063,26 @@ def upload_bytes_retry(sb, path, payload, content_type="image/webp", retries=3):
         except Exception as err:
             if attempt == retries - 1:
                 raise err
-            time.sleep(0.6 * (attempt + 1))
+            wait_s = min(15.0, 1.2 * (1.8 ** attempt)) + random.uniform(0.1, 0.7)
+            print(
+                f"    [Upload Retry {attempt + 1}/{retries - 1}] {path} ({type(err).__name__}), "
+                f"reconnect dalam {wait_s:.1f} dtk..."
+            )
+            time.sleep(wait_s)
+
+
+def run_db_retry(sb_url, sb_key, operation_fn, retries=5):
+    """Jalankan query DB penting dengan koneksi segar bila soket lama terkena idle disconnect."""
+    for attempt in range(retries):
+        try:
+            sb_fresh = create_client(sb_url, sb_key)
+            return operation_fn(sb_fresh)
+        except Exception as err:
+            if attempt == retries - 1:
+                raise err
+            wait_s = 1.5 * (attempt + 1)
+            print(f"    [DB Retry {attempt + 1}/{retries - 1}] {type(err).__name__}, tunggu {wait_s:.1f} dtk...")
+            time.sleep(wait_s)
 
 
 def list_all_files_in_folder(sb, folder):
@@ -1069,9 +1107,10 @@ def list_all_files_in_folder(sb, folder):
     return files
 
 
-def cleanup_supabase_old_data(sb, active_run_id, valid_storage_paths):
+def cleanup_supabase_old_data(sb_url, sb_key, active_run_id, valid_storage_paths):
     """Hapus baris DB run terdahulu & sapu file Storage yatim/usang agar kuota selalu lega."""
     print(">>> Menjalankan auto-cleanup database & storage Supabase...")
+    sb = create_client(sb_url, sb_key)
 
     try:
         sb.table("point_forecasts").delete().neq("run_id", active_run_id).execute()
@@ -1120,7 +1159,6 @@ def main():
 
     sb_url = os.environ["SUPABASE_URL"]
     sb_key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    sb = create_client(sb_url, sb_key)
 
     domain_files = {}
     for dom in (1, 2, 3):
@@ -1156,8 +1194,10 @@ def main():
         f"+{start_fhour:02d}j s/d +{end_fhour:02d}j"
     )
 
-    run_res = (
-        sb.table("wrf_runs")
+    run_res = run_db_retry(
+        sb_url,
+        sb_key,
+        lambda sb: sb.table("wrf_runs")
         .upsert(
             {
                 "init_time_utc": init_dt.isoformat(),
@@ -1168,7 +1208,7 @@ def main():
             },
             on_conflict="init_time_utc",
         )
-        .execute()
+        .execute(),
     )
     run_id = run_res.data[0]["id"]
 
@@ -1180,7 +1220,7 @@ def main():
 
     mp_ctx = multiprocessing.get_context("spawn")
     render_workers = min(4, os.cpu_count() or 2)
-    print(f">>> Menyiapkan {render_workers} worker render CPU paralel & {UPLOAD_WORKERS} thread upload...")
+    print(f">>> Menyiapkan {render_workers} worker render CPU paralel & {UPLOAD_WORKERS} thread upload terisolasi...")
 
     with (
         ProcessPoolExecutor(max_workers=render_workers, mp_context=mp_ctx) as render_pool,
@@ -1258,7 +1298,9 @@ def main():
                 uv_rel_path = f"{STORAGE_PREFIX}/{dom_key}/wind_uv_f{fh_str}.json"
                 valid_storage_paths.add(uv_rel_path)
                 domain_upload_futures.append(
-                    uploader.submit(upload_bytes_retry, sb, uv_rel_path, uv_json_bytes, "application/json")
+                    uploader.submit(
+                        upload_bytes_retry, sb_url, sb_key, uv_rel_path, uv_json_bytes, "application/json"
+                    )
                 )
 
                 if dom == max_dom and station_ij is not None:
@@ -1320,7 +1362,9 @@ def main():
                     rel_path = f"{STORAGE_PREFIX}/{dom_key}/{layer_id}_f{fh_str}.webp"
                     valid_storage_paths.add(rel_path)
                     domain_upload_futures.append(
-                        uploader.submit(upload_bytes_retry, sb, rel_path, webp_bytes, "image/webp")
+                        uploader.submit(
+                            upload_bytes_retry, sb_url, sb_key, rel_path, webp_bytes, "image/webp"
+                        )
                     )
 
             ds.close()
@@ -1349,7 +1393,7 @@ def main():
         }
     ).encode("utf-8")
     manifest_path = f"{STORAGE_PREFIX}/manifest.json"
-    upload_bytes_retry(sb, manifest_path, manifest_payload, "application/json")
+    upload_bytes_retry(sb_url, sb_key, manifest_path, manifest_payload, "application/json")
     valid_storage_paths.add(manifest_path)
 
     bounds_compat = json.dumps(
@@ -1360,29 +1404,41 @@ def main():
         }
     ).encode("utf-8")
     bounds_path = f"{STORAGE_PREFIX}/bounds.json"
-    upload_bytes_retry(sb, bounds_path, bounds_compat, "application/json")
+    upload_bytes_retry(sb_url, sb_key, bounds_path, bounds_compat, "application/json")
     valid_storage_paths.add(bounds_path)
 
-    # Bulk upsert data stasiun & sounding
+    # Bulk upsert data stasiun & sounding dengan koneksi segar
     print(
         f"\n>>> Mengirim {len(all_point_rows)} baris point_forecasts & "
         f"{len(all_sounding_rows)} baris sounding_profiles..."
     )
     if all_point_rows:
-        sb.table("point_forecasts").upsert(
-            all_point_rows, on_conflict="run_id,station_code,valid_time_utc"
-        ).execute()
+        run_db_retry(
+            sb_url,
+            sb_key,
+            lambda sb: sb.table("point_forecasts")
+            .upsert(all_point_rows, on_conflict="run_id,station_code,valid_time_utc")
+            .execute(),
+        )
 
     if all_sounding_rows:
-        sb.table("sounding_profiles").upsert(
-            all_sounding_rows, on_conflict="run_id,station_code,valid_time_utc,pressure_hpa"
-        ).execute()
+        run_db_retry(
+            sb_url,
+            sb_key,
+            lambda sb: sb.table("sounding_profiles")
+            .upsert(all_sounding_rows, on_conflict="run_id,station_code,valid_time_utc,pressure_hpa")
+            .execute(),
+        )
 
     # Tandai run baru selesai terlebih dahulu (zero-downtime bagi pengunjung web)
-    sb.table("wrf_runs").update({"status": "completed"}).eq("id", run_id).execute()
+    run_db_retry(
+        sb_url,
+        sb_key,
+        lambda sb: sb.table("wrf_runs").update({"status": "completed"}).eq("id", run_id).execute(),
+    )
 
     # Bersihkan run lama di DB & file sampah di Storage
-    cleanup_supabase_old_data(sb, run_id, valid_storage_paths)
+    cleanup_supabase_old_data(sb_url, sb_key, run_id, valid_storage_paths)
 
     print(
         f">>> Seluruh proses post-processing multi-domain & auto-cleanup tuntas "
